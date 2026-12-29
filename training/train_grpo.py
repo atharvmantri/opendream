@@ -15,12 +15,7 @@ import argparse
 import json
 import re
 from pathlib import Path
-
-import torch
-from datasets import Dataset
-from peft import PeftModel
-from transformers import AutoModelForCausalLM, AutoTokenizer
-from trl import GRPOConfig, GRPOTrainer
+from typing import Any
 
 
 def _parse_ops_safe(text: str) -> tuple[bool, list[dict]]:
@@ -164,6 +159,11 @@ def build_grpo_dataset(sft_jsonl: str, tokenizer) -> Dataset:
 
 
 def main() -> None:
+    import torch
+    from datasets import Dataset
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+    from trl import GRPOConfig, GRPOTrainer
+
     ap = argparse.ArgumentParser()
     ap.add_argument("--sft-model", required=True, help="Merged SFT checkpoint directory")
     ap.add_argument("--train-file", default="synth_data/train_sft.jsonl")
