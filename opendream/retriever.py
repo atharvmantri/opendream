@@ -168,8 +168,8 @@ class HybridRetriever:
         self._idf, self._avgdl = _build_bm25_index(self._docs)
         self._embeddings = self._embed_matrix(raw_texts)
 
-        # Index overlapping anchored dialogue windows from store.turns
-        self._windows = _build_dialogue_windows(self.store.turns, window_size=self.window_size, stride=1)
+        # Index anchored dialogue windows from store.turns (stride=2 halves embeddings with full coverage)
+        self._windows = _build_dialogue_windows(self.store.turns, window_size=self.window_size, stride=self.window_size)
         win_texts = [f"[{w['date']}] {w['text']}" if w["date"] else w["text"] for w in self._windows]
         self._win_docs = [_tokenize(t) for t in win_texts]
         self._win_idf, self._win_avgdl = _build_bm25_index(self._win_docs)

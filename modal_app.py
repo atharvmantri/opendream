@@ -576,29 +576,40 @@ def eval_cloud(
         if ws_path.exists():
             write_stats = json.loads(ws_path.read_text(encoding="utf-8"))
 
-    # ================= PHASE 2: GPU RETRIEVAL (BGE-LARGE + RERANKER-V2-M3) =================
-    print("=== PHASE 2: GPU Retrieval (bge-large + bge-reranker-v2-m3) ===", flush=True)
+    # ================= PHASE 2: GPU RETRIEVAL (BGE-LARGE + RERANKER-V2-M3, CACHED!) =================
+    print("=== PHASE 2: GPU Retrieval (bge-large + bge-reranker-v2-m3, global cache) ===", flush=True)
     t_ret = time.time()
     embedder = SentenceTransformer(EMBED_MODEL, device="cuda")
     reranker = CrossEncoder(RERANK_MODEL, device="cuda", max_length=512)
+    embed_cache: dict[str, list[float]] = {}
 
     def embed_fn(texts: list[str]) -> list[list[float]]:
-        vecs = embedder.encode(texts, batch_size=128, normalize_embeddings=True, show_progress_bar=False)
-        return vecs.tolist()
+        missing_idx = []
+        missing_txt = []
+        seen_local: dict[str, int] = {}
+        for i, t in enumerate(texts):
+            if t not in embed_cache and t not in seen_local:
+                seen_local[t] = len(missing_txt)
+                missing_txt.append(t)
+                missing_idx.append(i)
+        if missing_txt:
+            vecs = embedder.encode(missing_txt, batch_size=512, normalize_embeddings=True, show_progress_bar=False)
+            for t, v in zip(missing_txt, vecs):
+                embed_cache[t] = v.tolist()
+        return [embed_cache[t] for t in texts]
 
     def rerank_fn(query: str, docs: list[str]) -> list[float]:
         pairs = [(query, d) for d in docs]
-        scores = reranker.predict(pairs, batch_size=64, show_progress_bar=False)
+        scores = reranker.predict(pairs, batch_size=128, show_progress_bar=False)
         return [float(s) for s in scores]
 
     # Retrieve LoCoMo
     locomo_items = []
-    for c in locomo_data:
+    for ci, c in enumerate(locomo_data):
         sid = c.get("sample_id", "conv")
         st = OpenDreamStore.load(locomo_store_dir / f"{sid}.json")
         retr = HybridRetriever(st, embed_fn=embed_fn, rerank_fn=rerank_fn)
-        if len(st.facts) > 0:
-            retr.rebuild_index()
+        retr.rebuild_index()
         for qa in c["qa"]:
             if qa.get("category") not in (1, 2, 3, 4):
                 continue
@@ -618,15 +629,15 @@ def eval_cloud(
                 "context": mem.context_text,
                 "retrieved_tokens": mem.estimated_tokens,
             })
+        print(f"  [ret locomo] {ci+1}/{len(locomo_data)} cache={len(embed_cache)} elapsed={time.time()-t_ret:.1f}s", flush=True)
 
     # Retrieve LongMemEval-S
     lme_items = []
-    for e in lme_data:
+    for ei, e in enumerate(lme_data):
         qid = e["question_id"]
         st = OpenDreamStore.load(lme_store_dir / f"{qid}.json")
         retr = HybridRetriever(st, embed_fn=embed_fn, rerank_fn=rerank_fn)
-        if len(st.facts) > 0:
-            retr.rebuild_index()
+        retr.rebuild_index()
         mem = retr.retrieve(
             e["question"],
             top_k_facts=top_k_facts,
@@ -643,6 +654,8 @@ def eval_cloud(
             "context": mem.context_text,
             "retrieved_tokens": mem.estimated_tokens,
         })
+        if (ei + 1) % 50 == 0 or (ei + 1) == len(lme_data):
+            print(f"  [ret lme] {ei+1}/{len(lme_data)} cache={len(embed_cache)} elapsed={time.time()-t_ret:.1f}s", flush=True)
 
     print(f"Retrieval done in {time.time()-t_ret:.1f}s (LoCoMo={len(locomo_items)}, LME={len(lme_items)})", flush=True)
     del embedder, reranker
