@@ -19,7 +19,7 @@ import modal
 APP_NAME = "opendream-h100"
 VOL_NAME = "opendream-vol"
 BASE_MODEL = "Qwen/Qwen2.5-7B-Instruct"
-READER_MODEL = "Qwen/Qwen2.5-32B-Instruct-AWQ"
+READER_MODEL = "Qwen/Qwen2.5-72B-Instruct-AWQ"
 EMBED_MODEL = "BAAI/bge-large-en-v1.5"
 RERANK_MODEL = "BAAI/bge-reranker-v2-m3"
 
@@ -300,10 +300,10 @@ def eval_cloud(
     skip_ingest: bool = False,
     use_base_writer: bool = False,
     reader_model: str = READER_MODEL,
-    top_k_facts: int = 10,
+    top_k_facts: int = 12,
     top_k_dossiers: int = 2,
-    top_k_turns: int = 4,
-    max_tokens: int = 1400,
+    top_k_turns: int = 10,
+    max_tokens: int = 2200,
     lme_limit: int = 500,
 ) -> dict:
     """Full cloud H100 evaluation: vLLM ingest -> BGE-large + BGE-reranker -> vLLM 32B answer & exact judge."""
@@ -656,8 +656,8 @@ def eval_cloud(
         model=reader_model,
         dtype="float16",
         quantization="awq" if "awq" in reader_model.lower() else None,
-        gpu_memory_utilization=0.90,
-        max_model_len=4096,
+        gpu_memory_utilization=0.92,
+        max_model_len=6144,
         trust_remote_code=True,
     )
     r_tok = r_llm.get_tokenizer()
@@ -674,7 +674,7 @@ def eval_cloud(
         _r_fmt(LOCOMO_READER_PROMPT, f"MEMORIES:\n{it['context'] or '(none)'}\n\nQUESTION: {it['question']}")
         for it in locomo_items
     ]
-    locomo_ans_outs = r_llm.generate(locomo_ans_prompts, SamplingParams(temperature=0.0, max_tokens=200), use_tqdm=False)
+    locomo_ans_outs = r_llm.generate(locomo_ans_prompts, SamplingParams(temperature=0.0, max_tokens=320), use_tqdm=False)
     locomo_ans_in = 0
     locomo_ans_out = 0
     for it, o in zip(locomo_items, locomo_ans_outs):
@@ -697,7 +697,7 @@ def eval_cloud(
         _r_fmt(LME_READER_PROMPT, f"CURRENT_DATE: {it['question_date']}\nMEMORIES:\n{it['context'] or '(none)'}\n\nQUESTION: {it['question']}")
         for it in lme_items
     ]
-    lme_ans_outs = r_llm.generate(lme_ans_prompts, SamplingParams(temperature=0.0, max_tokens=200), use_tqdm=False)
+    lme_ans_outs = r_llm.generate(lme_ans_prompts, SamplingParams(temperature=0.0, max_tokens=384), use_tqdm=False)
     lme_ans_in = 0
     lme_ans_out = 0
     for it, o in zip(lme_items, lme_ans_outs):

@@ -151,7 +151,7 @@ def test_verbatim_turn_fallback() -> None:
     retr = HybridRetriever(store)
     res = retr.retrieve("How much did Caroline's charity race raise?", top_k_facts=4, top_k_turns=2, max_tokens=500)
     assert "$1,450" in res.context_text
-    assert "Exact Source Excerpts" in res.context_text
+    assert "Exact Conversation Excerpts" in res.context_text
     assert res.estimated_tokens <= 500
 
 

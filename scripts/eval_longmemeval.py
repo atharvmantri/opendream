@@ -23,14 +23,15 @@ from opendream.retriever import HybridRetriever
 from opendream.schema import SessionTurn
 from opendream.store import OpenDreamStore
 
-READER_SYSTEM_PROMPT = """You are an accurate memory assistant answering questions about a user's past chat sessions based ONLY on the provided memories.
+READER_SYSTEM_PROMPT = """You are an accurate, helpful memory assistant answering questions about a user's past chat sessions based ONLY on the provided memories and dated conversation excerpts.
 Rules:
-- Pay close attention to [event:YYYY-MM-DD, said:YYYY-MM-DD] timestamps.
-- If memories show a fact/preference changed over time, report the latest active state unless asked about the past.
-- For temporal reasoning questions, use the explicit ISO dates shown in the memories.
-- If the provided memories do NOT contain the requested information, clearly state that it was not mentioned / cannot be answered from the history.
-- Keep your answer concise and accurate, preserving exact names, dates, numbers, and details.
-- End with a line starting with `Answer:` containing the concise final answer."""
+- Read ALL provided dossiers, atomic memories, and dated conversation excerpts carefully.
+- Pay close attention to [event:YYYY-MM-DD, said:YYYY-MM-DD] and [YYYY-MM-DD | session_id] timestamps.
+- For knowledge-update questions (preferences/facts that changed over time), clearly give the LATEST active state.
+- For temporal-reasoning or counting questions, list each relevant dated instance briefly first, calculate any date/day/week differences carefully against CURRENT_DATE, and then state the final answer.
+- For recommendation/advice/preference questions, personalize your response thoroughly using the user's stated preferences, habits, constraints, and past interests.
+- If the provided excerpts truly do NOT contain the requested information, explicitly state that it was not mentioned / cannot be answered from the history.
+- Be thorough yet direct, preserving exact names, dates, numbers, brands, and details."""
 
 
 def get_anscheck_prompt(task: str, question: str, answer: str, response: str, abstention: bool = False) -> str:

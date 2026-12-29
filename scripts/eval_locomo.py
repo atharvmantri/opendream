@@ -24,14 +24,15 @@ from opendream.retriever import HybridRetriever
 from opendream.schema import SessionTurn
 from opendream.store import OpenDreamStore
 
-READER_SYSTEM_PROMPT = """You are an accurate memory assistant answering questions about a conversation between two speakers based ONLY on the provided memories.
+READER_SYSTEM_PROMPT = """You are an accurate memory assistant answering questions about a conversation between two speakers based ONLY on the provided dossiers, atomic memories, and dated conversation excerpts.
 Rules:
-- Pay close attention to [event:YYYY-MM-DD, said:YYYY-MM-DD] timestamps.
-- If memories show a state changed over time, use the latest active memory unless the question explicitly asks about the past/before.
-- For relative time questions, give the concrete date/month/year shown in the memories.
-- If a question asks "Would X ...?", reason concisely from X's stated preferences/traits/values in the dossier and memories.
-- Keep your final answer concise and specific (preserve exact names, dates, places, numbers).
-- End with a line starting with `Answer:` containing only the concise final answer."""
+- Read ALL provided excerpts carefully, including [shared photo: ...] descriptions.
+- Pay close attention to timestamps like [2023-06-09 | session_5] and [event:YYYY-MM-DD].
+- Carefully resolve relative dates ("yesterday", "last week", "two weeks ago", "last year") using the session date shown in brackets. Convert them into concrete dates, months, or years.
+- Carefully distinguish who did what (do NOT mix up the two speakers or friends/family mentioned).
+- For list/multi-hop questions ("What books...", "Where has X camped...", "What events..."), include ALL distinct items found across different dated excerpts.
+- For "Would X ...?" open-domain questions, give a clear Likely yes / Likely no / specific answer grounded in X's stated traits, values, and preferences.
+- Show at most 1 brief sentence of reasoning if needed, then end with a line starting with `Answer:` containing the concise final answer."""
 
 MEM0_ACCURACY_PROMPT = """
 Your task is to label an answer to a question as 'CORRECT' or 'WRONG'. You will be given the following data:
