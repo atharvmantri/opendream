@@ -459,9 +459,11 @@ def eval_cloud(
 
         for ci, st in enumerate(locomo_stores):
             st.save(locomo_store_dir / f"{st.namespace}.json")
+        vol.commit()
         print(f"LoCoMo ingest done in {time.time()-t0:.1f}s | total_facts={sum(len(s.facts) for s in locomo_stores)}", flush=True)
 
-        # 1B. LongMemEval-S: deduplicate unique session chunks & extract in ONE massive vLLM batch!
+        # 1B. LongMemEval-S: deduplicate unique USER-centric session chunks (assistant walls stay in store.turns!)
+        # Cuts ~92K chunks -> ~8-12K chunks (~10x faster + less noise in atomic facts!)
         t_lme = time.time()
         unique_jobs: list[tuple[str, str, str]] = []
         seen_ck: set[str] = set()
@@ -474,11 +476,22 @@ def eval_cloud(
             for s_turns, s_date, s_id in zip(sessions, dates, ids):
                 iso_obj = parse_session_date(s_date)
                 iso_date = iso_obj.isoformat() if iso_obj else s_date
-                turns = [SessionTurn(speaker=t.get("role", "user"), text=t.get("content", "")) for t in s_turns]
-                kept, _, _ = filter_turns(turns)
+                all_turns = [SessionTurn(speaker=t.get("role", "user"), text=t.get("content", "")) for t in s_turns]
+                kept, _, _ = filter_turns(all_turns)
                 if not kept:
                     continue
-                lines, chunks = _chunk_turns(kept, iso_date, max_chars=3600)
+                # Full anchored lines go into verbatim turn index (capped per turn for fast BM25)
+                lines = []
+                for t in kept:
+                    txt, _ = anchor_relative_dates(t.text[:1000], iso_date)
+                    lines.append(f"{t.speaker}: {txt}")
+                # Extraction focuses on user turns + concise assistant replies (<500 chars)
+                ext_turns = [
+                    SessionTurn(speaker=t.speaker, text=t.text[:1200])
+                    for t in kept
+                    if t.speaker.lower() == "user" or len(t.text) <= 500
+                ]
+                _, chunks = _chunk_turns(ext_turns, iso_date, max_chars=3600)
                 keys = []
                 for ch in chunks:
                     ck = hashlib.sha256(f"{iso_date}||{ch}".encode("utf-8")).hexdigest()[:16]
