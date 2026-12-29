@@ -339,6 +339,11 @@ def eval_cloud(
         lines = []
         for t in turns:
             text, _ = anchor_relative_dates(t.text, iso_date)
+            # Split ultra-long single turns (e.g. LongMemEval code/essay pastes) so chunks stay well within max_model_len
+            if len(text) > max_chars:
+                for start in range(0, len(text), max_chars):
+                    lines.append(f"{t.speaker}: {text[start:start+max_chars]}")
+                continue
             line = f"{t.speaker}: {text}"
             if t.caption:
                 line += f" [shared photo: {t.caption}]"
@@ -365,7 +370,7 @@ def eval_cloud(
             model=writer_path,
             dtype="bfloat16",
             gpu_memory_utilization=0.88,
-            max_model_len=4096,
+            max_model_len=8192,
             trust_remote_code=True,
         )
         w_tok = w_llm.get_tokenizer()
@@ -485,10 +490,13 @@ def eval_cloud(
             entry_meta.append((e, per_e))
 
         print(f"LongMemEval-S: {len(lme_data)} Qs -> {len(unique_jobs)} unique chunks", flush=True)
-        lme_prompts = [
-            _fmt(EXTRACTOR_SYSTEM_PROMPT, f"SESSION_DATE: {dt}\nEXISTING_MEMORIES:\n(none)\n\nSESSION_TRANSCRIPT:\n{ch}")
-            for _, dt, ch in unique_jobs
-        ]
+        lme_prompts = []
+        for _, dt, ch in unique_jobs:
+            p = _fmt(EXTRACTOR_SYSTEM_PROMPT, f"SESSION_DATE: {dt}\nEXISTING_MEMORIES:\n(none)\n\nSESSION_TRANSCRIPT:\n{ch}")
+            ids = w_tok.encode(p)
+            if len(ids) > 7600:
+                p = w_tok.decode(ids[:7600])
+            lme_prompts.append(p)
         lme_cache: dict[str, list[dict]] = {}
         outs = w_llm.generate(lme_prompts, SamplingParams(temperature=0.0, max_tokens=320), use_tqdm=False)
         for (ck, _, _), o in zip(unique_jobs, outs):
