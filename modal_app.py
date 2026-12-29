@@ -166,7 +166,7 @@ def train_dreamer1(
             gradient_accumulation_steps=2,
             learning_rate=2e-4,
             lr_scheduler_type="cosine",
-            warmup_ratio=0.05,
+            warmup_steps=15,
             logging_steps=10,
             eval_strategy="steps",
             eval_steps=50,
