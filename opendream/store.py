@@ -26,6 +26,8 @@ class OpenDreamStore:
         self._next_seq: int = 1
         # Optional raw session buffer (fallback/provenance only, never stuffed blindly)
         self.sessions_ingested: int = 0
+        # Relative-date-anchored, Tier-0-filtered verbatim turns for surgical fallback
+        self.turns: list[dict] = []
 
     def _new_id(self) -> str:
         fid = f"m_{self._next_seq:05d}"
@@ -215,6 +217,7 @@ class OpenDreamStore:
             "sessions_ingested": self.sessions_ingested,
             "facts": [f.model_dump() for f in self.facts.values()],
             "dossiers": [d.model_dump() for d in self.dossiers.values()],
+            "turns": self.turns,
         }
         p.write_text(json.dumps(payload, indent=2), encoding="utf-8")
 
@@ -225,6 +228,7 @@ class OpenDreamStore:
         store = cls(namespace=data.get("namespace", "default"))
         store._next_seq = data.get("next_seq", 1)
         store.sessions_ingested = data.get("sessions_ingested", 0)
+        store.turns = data.get("turns", [])
         for fd in data.get("facts", []):
             f = AtomicFact(**fd)
             store.facts[f.id] = f

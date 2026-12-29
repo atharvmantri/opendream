@@ -13,8 +13,8 @@ from pathlib import Path
 
 import torch
 from datasets import Dataset
-from peft import LoraConfig, get_peft_model
-from transformers import AutoModelForCausalLM, AutoTokenizer
+from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training
+from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
 from trl import SFTConfig, SFTTrainer
 
 
@@ -44,6 +44,7 @@ def main() -> None:
     ap.add_argument("--lr", type=float, default=2e-4)
     ap.add_argument("--max-seq-len", type=int, default=2048)
     ap.add_argument("--lora-r", type=int, default=32)
+    ap.add_argument("--load-in-4bit", action="store_true")
     ap.add_argument("--merge", action="store_true")
     args = ap.parse_args()
 
@@ -53,18 +54,30 @@ def main() -> None:
     use_bf16 = torch.cuda.is_available() and torch.cuda.is_bf16_supported()
     dtype = torch.bfloat16 if use_bf16 else torch.float16
 
-    print(f"Loading tokenizer & base model: {args.base_model} (dtype={dtype})", flush=True)
+    print(f"Loading tokenizer & base model: {args.base_model} (dtype={dtype}, 4bit={args.load_in_4bit})", flush=True)
     tokenizer = AutoTokenizer.from_pretrained(args.base_model, trust_remote_code=True)
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
 
+    bnb_cfg = None
+    if args.load_in_4bit:
+        bnb_cfg = BitsAndBytesConfig(
+            load_in_4bit=True,
+            bnb_4bit_quant_type="nf4",
+            bnb_4bit_compute_dtype=dtype,
+            bnb_4bit_use_double_quant=True,
+        )
+
     model = AutoModelForCausalLM.from_pretrained(
         args.base_model,
-        torch_dtype=dtype,
+        quantization_config=bnb_cfg,
+        torch_dtype=dtype if not args.load_in_4bit else None,
         device_map="auto",
         trust_remote_code=True,
     )
     model.config.use_cache = False
+    if args.load_in_4bit:
+        model = prepare_model_for_kbit_training(model)
 
     lora_cfg = LoraConfig(
         r=args.lora_r,

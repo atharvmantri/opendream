@@ -150,6 +150,12 @@ class OpenDreamPipeline:
             if t.caption:
                 line += f" [shared photo: {t.caption}]"
             lines.append(line)
+            self.store.turns.append({
+                "session_id": session_id,
+                "date": iso_date or "",
+                "speaker": t.speaker,
+                "text": line,
+            })
 
         # Chunk long sessions so small local models maintain high recall
         chunks: list[str] = []

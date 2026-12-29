@@ -161,17 +161,19 @@ def build_grpo_dataset(sft_jsonl: str, tokenizer) -> Dataset:
 def main() -> None:
     import torch
     from datasets import Dataset
-    from transformers import AutoModelForCausalLM, AutoTokenizer
+    from peft import PeftModel, prepare_model_for_kbit_training
+    from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
     from trl import GRPOConfig, GRPOTrainer
 
     ap = argparse.ArgumentParser()
-    ap.add_argument("--sft-model", required=True, help="Merged SFT checkpoint directory")
+    ap.add_argument("--base-model", default="Qwen/Qwen2.5-3B-Instruct")
+    ap.add_argument("--sft-adapter", required=True, help="SFT LoRA adapter directory (loaded trainable on 4-bit base)")
     ap.add_argument("--train-file", default="synth_data/train_sft.jsonl")
     ap.add_argument("--out-dir", default="checkpoints/dreamer1-grpo")
     ap.add_argument("--max-steps", type=int, default=120)
     ap.add_argument("--num-generations", type=int, default=4)
     ap.add_argument("--lr", type=float, default=5e-6)
-    ap.add_argument("--max-completion-length", type=int, default=450)
+    ap.add_argument("--max-completion-length", type=int, default=384)
     args = ap.parse_args()
 
     out_dir = Path(args.out_dir)
@@ -180,16 +182,26 @@ def main() -> None:
     use_bf16 = torch.cuda.is_available() and torch.cuda.is_bf16_supported()
     dtype = torch.bfloat16 if use_bf16 else torch.float16
 
-    tokenizer = AutoTokenizer.from_pretrained(args.sft_model, trust_remote_code=True)
+    tokenizer = AutoTokenizer.from_pretrained(args.base_model, trust_remote_code=True)
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
 
-    model = AutoModelForCausalLM.from_pretrained(
-        args.sft_model,
-        torch_dtype=dtype,
+    bnb_cfg = BitsAndBytesConfig(
+        load_in_4bit=True,
+        bnb_4bit_quant_type="nf4",
+        bnb_4bit_compute_dtype=dtype,
+        bnb_4bit_use_double_quant=True,
+    )
+    print(f"Loading 4-bit base {args.base_model} + trainable SFT adapter {args.sft_adapter}", flush=True)
+    base_model = AutoModelForCausalLM.from_pretrained(
+        args.base_model,
+        quantization_config=bnb_cfg,
         device_map="auto",
         trust_remote_code=True,
     )
+    base_model = prepare_model_for_kbit_training(base_model, use_gradient_checkpointing=True)
+    model = PeftModel.from_pretrained(base_model, args.sft_adapter, is_trainable=True)
+    model.print_trainable_parameters()
 
     train_ds = build_grpo_dataset(args.train_file, tokenizer)
     print(f"GRPO prioritized prompts: {len(train_ds)}", flush=True)
@@ -209,8 +221,9 @@ def main() -> None:
         gradient_accumulation_steps=4,
         num_generations=args.num_generations,
         learning_rate=args.lr,
-        beta=0.04,  # KL penalty toward SFT reference
+        beta=0.04,  # KL penalty toward SFT reference (computed by disabling adapter!)
         max_completion_length=args.max_completion_length,
+        gradient_checkpointing=True,
         logging_steps=5,
         save_steps=40,
         save_total_limit=2,
@@ -229,10 +242,10 @@ def main() -> None:
     )
     trainer.train()
 
-    final_dir = out_dir / "final"
-    trainer.save_model(str(final_dir))
-    tokenizer.save_pretrained(str(final_dir))
-    print(f"Saved GRPO-trained Dreamer-1 model to {final_dir}", flush=True)
+    adapter_dir = out_dir / "adapter"
+    trainer.model.save_pretrained(str(adapter_dir))
+    tokenizer.save_pretrained(str(adapter_dir))
+    print(f"Saved GRPO LoRA adapter to {adapter_dir}", flush=True)
 
 
 if __name__ == "__main__":

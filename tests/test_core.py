@@ -142,6 +142,19 @@ def test_parse_delta_ops_handles_fences() -> None:
     assert ops[0].event_date == "2024-02-01"
 
 
+def test_verbatim_turn_fallback() -> None:
+    store = OpenDreamStore("turn_test")
+    store.turns = [
+        {"session_id": "s1", "date": "2023-05-08", "speaker": "Melanie", "text": "Melanie: I painted a sunrise over the lake yesterday (2023-05-07). [shared photo: orange sunrise reflection]"},
+        {"session_id": "s2", "date": "2023-06-01", "speaker": "Caroline", "text": "Caroline: My charity race raised $1,450 for local schools."},
+    ]
+    retr = HybridRetriever(store)
+    res = retr.retrieve("How much did Caroline's charity race raise?", top_k_facts=4, top_k_turns=2, max_tokens=500)
+    assert "$1,450" in res.context_text
+    assert "Exact Source Excerpts" in res.context_text
+    assert res.estimated_tokens <= 500
+
+
 def test_cost_tracker() -> None:
     ct = CostTracker(writer_model="qwen2.5-7b-api", answer_model="claude-sonnet-5-5")
     ct.write_bucket.add(10000, 1000)
