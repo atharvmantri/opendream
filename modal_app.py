@@ -22,7 +22,7 @@ VOL_NAME = "opendream-vol"
 GPU_TYPE = "L40S"
 BASE_MODEL = "Qwen/Qwen2.5-7B-Instruct"
 TEACHER_MODEL = "Qwen/Qwen2.5-14B-Instruct-AWQ"
-READER_MODEL = "Qwen/Qwen2.5-32B-Instruct-AWQ"
+READER_MODEL = "Qwen/Qwen2.5-14B-Instruct-AWQ"
 EMBED_MODEL = "BAAI/bge-large-en-v1.5"
 RERANK_MODEL = "BAAI/bge-reranker-v2-m3"
 
@@ -348,7 +348,7 @@ def train_dreamer1_v2(
     return stats
 
 
-@app.function(image=image, gpu=GPU_TYPE, volumes={"/vol": vol}, timeout=3600)
+@app.function(image=image, gpu=GPU_TYPE, volumes={"/vol": vol}, timeout=5400)
 def eval_v3_l40s(
     skip_ingest: bool = False,
     writer_model: str = "/vol/checkpoints/dreamer1-7b-v2-merged",
@@ -621,13 +621,18 @@ def eval_v3_l40s(
         if (ei + 1) % 100 == 0 or (ei + 1) == len(lme_data):
             print(f"  [ret lme] {ei+1}/{len(lme_data)} cache={len(cache)} elapsed={time.time()-t_ret:.1f}s", flush=True)
 
+    # Save retrieved contexts immediately so we never have to re-embed/re-rerank!
+    ctx_cache_path = results_dir / "contexts_v2.json"
+    ctx_cache_path.write_text(json.dumps({"locomo": locomo_items, "lme": lme_items}), encoding="utf-8")
+    vol.commit()
+
     del embedder, reranker
     gc.collect()
     torch.cuda.empty_cache()
 
-    # ---------- PHASE 3: 2-Hop Batched vLLM 32B-AWQ Answering + Exact Judges ----------
-    print(f"=== PHASE 3: 2-Hop vLLM Reader/Judge ({reader_model}) ===", flush=True)
-    r_llm = LLM(model=reader_model, dtype="float16", quantization="awq" if "awq" in reader_model.lower() else None, gpu_memory_utilization=0.90, max_model_len=6144, trust_remote_code=True)
+    # ---------- PHASE 3: 2-Hop Batched vLLM AWQ-Marlin Answering + Exact Judges ----------
+    print(f"=== PHASE 3: 2-Hop vLLM Reader/Judge ({reader_model}, awq_marlin) ===", flush=True)
+    r_llm = LLM(model=reader_model, dtype="float16", quantization="awq_marlin" if "awq" in reader_model.lower() else None, gpu_memory_utilization=0.90, max_model_len=6144, trust_remote_code=True)
     r_tok = r_llm.get_tokenizer()
 
     def _rf(sp, up):
