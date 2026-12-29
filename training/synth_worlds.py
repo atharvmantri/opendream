@@ -190,15 +190,31 @@ def generate_world(world_id: int, rng: random.Random) -> dict:
     ]
     sessions.append({"session_id": f"w{world_id}_s5", "date": d5.isoformat(), "turns": s5_turns, "gold_ops": s5_ops, "is_noop": False})
 
-    # --- Session 6: Reflection / trip outcome ---
+    # --- Session 6: Reflection / trip outcome + photo caption + preference ---
     s6_turns = [
-        {"speaker": sp_b, "text": f"Just got back from {trip_city} with {rel_friend} yesterday — best trip ever!"},
+        {"speaker": sp_b, "text": f"Just got back from {trip_city} with {rel_friend} yesterday — best trip ever!", "caption": f"two people smiling at a scenic overlook in {trip_city}"},
         {"speaker": sp_a, "text": f"Can't wait to hear about it! Let's grab {food_fav} soon."},
+        {"speaker": sp_b, "text": f"Definitely! I've also been volunteering at the local animal shelter every Saturday morning because I really care about animal welfare."},
     ]
     s6_ops = [
         {"op": "EXTEND", "entity": sp_b, "predicate": "trip", "fact": f"{sp_b} returned from the trip to {trip_city} with sister {rel_friend}.", "kind": "event", "event_date": (d6 - timedelta(days=1)).isoformat(), "extends_predicate": "trip"},
+        {"op": "ADD", "entity": sp_b, "predicate": "photo", "fact": f"{sp_b} shared a photo with {rel_friend} at a scenic overlook in {trip_city}.", "kind": "event", "event_date": (d6 - timedelta(days=1)).isoformat()},
+        {"op": "ADD", "entity": sp_b, "predicate": "volunteering", "fact": f"{sp_b} volunteers at the local animal shelter every Saturday morning due to caring about animal welfare.", "kind": "preference", "event_date": d6.isoformat()},
     ]
     sessions.append({"session_id": f"w{world_id}_s6", "date": d6.isoformat(), "turns": s6_turns, "gold_ops": s6_ops, "is_noop": False})
+
+    # --- Session 7: Relative-date past memory + explicit plan update ---
+    d7 = d6 + timedelta(days=rng.randint(10, 25))
+    trip2_city = rng.choice([c for c in CITIES if c not in (city1, city2, trip_city)])
+    s7_turns = [
+        {"speaker": sp_a, "text": f"Oh, I forgot to mention — I visited {trip2_city} last year and took a ton of photos."},
+        {"speaker": sp_b, "text": f"No way! I actually decided to switch from {hobby2} to {hobby1} next month."},
+    ]
+    s7_ops = [
+        {"op": "ADD", "entity": sp_a, "predicate": "past_trip", "fact": f"{sp_a} visited {trip2_city} and took many photos.", "kind": "event", "event_date": str(d7.year - 1)},
+        {"op": "UPDATE", "entity": sp_b, "predicate": "hobby", "fact": f"{sp_b} decided to switch from {hobby2} to {hobby1}.", "kind": "plan", "event_date": (d7 + timedelta(days=30)).strftime("%Y-%m"), "replaces_predicate": "hobby"},
+    ]
+    sessions.append({"session_id": f"w{world_id}_s7", "date": d7.isoformat(), "turns": s7_turns, "gold_ops": s7_ops, "is_noop": False})
 
     # --- Held-out QA pairs covering all 5 hard categories ---
     qas.extend([
@@ -246,7 +262,10 @@ def build_sft_examples(worlds: list[dict], system_prompt: str) -> list[dict]:
             tx_lines = []
             for t in s["turns"]:
                 ann, _ = anchor_relative_dates(t["text"], s_date)
-                tx_lines.append(f"{t['speaker']}: {ann}")
+                line = f"{t['speaker']}: {ann}"
+                if t.get("caption"):
+                    line += f" [shared photo: {t['caption']}]"
+                tx_lines.append(line)
 
             user_msg = (
                 f"SESSION_DATE: {s_date}\n"
