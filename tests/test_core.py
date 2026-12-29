@@ -155,6 +155,19 @@ def test_verbatim_turn_fallback() -> None:
     assert res.estimated_tokens <= 500
 
 
+def test_sort_after_pack_keeps_newer_high_ranked_window() -> None:
+    """Regression test: chronological sorting must happen AFTER packing into max_tokens."""
+    store = OpenDreamStore("pack_test")
+    store.turns = [
+        {"session_id": "s1", "date": "2023-01-01", "speaker": "User", "text": "User: Old filler note about weather and coffee and pancakes " + ("blah " * 80)},
+        {"session_id": "s2", "date": "2023-02-01", "speaker": "User", "text": "User: Another old filler note about sunny days and traffic " + ("yada " * 80)},
+        {"session_id": "s3", "date": "2024-06-15", "speaker": "User", "text": "User: My new internet plan speed is 500 Mbps."},
+    ]
+    retr = HybridRetriever(store, window_size=1)
+    res = retr.retrieve("What speed is my new internet plan?", top_k_facts=2, top_k_turns=3, max_tokens=220)
+    assert "500 Mbps" in res.context_text
+
+
 def test_cost_tracker() -> None:
     ct = CostTracker(writer_model="qwen2.5-7b-api", answer_model="claude-sonnet-5-5")
     ct.write_bucket.add(10000, 1000)

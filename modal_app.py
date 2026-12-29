@@ -299,11 +299,12 @@ def merge_sft_adapter(base_model: str = BASE_MODEL) -> dict:
 def eval_cloud(
     skip_ingest: bool = False,
     use_base_writer: bool = False,
+    bench: str = "both",
     reader_model: str = READER_MODEL,
-    top_k_facts: int = 12,
+    top_k_facts: int = 15,
     top_k_dossiers: int = 2,
-    top_k_turns: int = 10,
-    max_tokens: int = 2200,
+    top_k_turns: int = 15,
+    max_tokens: int = 2600,
     lme_limit: int = 500,
 ) -> dict:
     """Full cloud H100 evaluation: vLLM ingest -> BGE-large + BGE-reranker -> vLLM 32B answer & exact judge."""
@@ -576,22 +577,23 @@ def eval_cloud(
         if ws_path.exists():
             write_stats = json.loads(ws_path.read_text(encoding="utf-8"))
 
+    run_locomo = bench in ("both", "locomo")
+    run_lme = bench in ("both", "longmemeval")
+
     # ================= PHASE 2: GPU RETRIEVAL (BGE-LARGE + RERANKER-V2-M3, CACHED!) =================
-    print("=== PHASE 2: GPU Retrieval (bge-large + bge-reranker-v2-m3, global cache) ===", flush=True)
+    print(f"=== PHASE 2: GPU Retrieval (bench={bench}, bge-large + bge-reranker-v2-m3, global cache) ===", flush=True)
     t_ret = time.time()
     embedder = SentenceTransformer(EMBED_MODEL, device="cuda")
-    reranker = CrossEncoder(RERANK_MODEL, device="cuda", max_length=512)
+    reranker = CrossEncoder(RERANK_MODEL, device="cuda", max_length=384)
     embed_cache: dict[str, list[float]] = {}
 
     def embed_fn(texts: list[str]) -> list[list[float]]:
-        missing_idx = []
         missing_txt = []
-        seen_local: dict[str, int] = {}
-        for i, t in enumerate(texts):
+        seen_local: set[str] = set()
+        for t in texts:
             if t not in embed_cache and t not in seen_local:
-                seen_local[t] = len(missing_txt)
+                seen_local.add(t)
                 missing_txt.append(t)
-                missing_idx.append(i)
         if missing_txt:
             vecs = embedder.encode(missing_txt, batch_size=512, normalize_embeddings=True, show_progress_bar=False)
             for t, v in zip(missing_txt, vecs):
@@ -603,59 +605,61 @@ def eval_cloud(
         scores = reranker.predict(pairs, batch_size=128, show_progress_bar=False)
         return [float(s) for s in scores]
 
-    # Retrieve LoCoMo
+    # Retrieve LoCoMo (window_size=2 for short conversational exchanges)
     locomo_items = []
-    for ci, c in enumerate(locomo_data):
-        sid = c.get("sample_id", "conv")
-        st = OpenDreamStore.load(locomo_store_dir / f"{sid}.json")
-        retr = HybridRetriever(st, embed_fn=embed_fn, rerank_fn=rerank_fn)
-        retr.rebuild_index()
-        for qa in c["qa"]:
-            if qa.get("category") not in (1, 2, 3, 4):
-                continue
+    if run_locomo:
+        for ci, c in enumerate(locomo_data):
+            sid = c.get("sample_id", "conv")
+            st = OpenDreamStore.load(locomo_store_dir / f"{sid}.json")
+            retr = HybridRetriever(st, embed_fn=embed_fn, rerank_fn=rerank_fn, window_size=2)
+            retr.rebuild_index()
+            for qa in c["qa"]:
+                if qa.get("category") not in (1, 2, 3, 4):
+                    continue
+                mem = retr.retrieve(
+                    qa["question"],
+                    top_k_facts=top_k_facts,
+                    top_k_dossiers=top_k_dossiers,
+                    top_k_turns=top_k_turns,
+                    max_tokens=max_tokens,
+                )
+                locomo_items.append({
+                    "sample_id": sid,
+                    "category": int(qa["category"]),
+                    "category_name": CAT_NAMES[int(qa["category"])],
+                    "question": qa["question"],
+                    "gold": str(qa["answer"]),
+                    "context": mem.context_text,
+                    "retrieved_tokens": mem.estimated_tokens,
+                })
+            print(f"  [ret locomo] {ci+1}/{len(locomo_data)} cache={len(embed_cache)} elapsed={time.time()-t_ret:.1f}s", flush=True)
+
+    # Retrieve LongMemEval-S (window_size=1 so user facts are NEVER diluted by 1,000-char assistant essays!)
+    lme_items = []
+    if run_lme:
+        for ei, e in enumerate(lme_data):
+            qid = e["question_id"]
+            st = OpenDreamStore.load(lme_store_dir / f"{qid}.json")
+            retr = HybridRetriever(st, embed_fn=embed_fn, rerank_fn=rerank_fn, window_size=1)
+            retr.rebuild_index()
             mem = retr.retrieve(
-                qa["question"],
+                e["question"],
                 top_k_facts=top_k_facts,
                 top_k_dossiers=top_k_dossiers,
                 top_k_turns=top_k_turns,
                 max_tokens=max_tokens,
             )
-            locomo_items.append({
-                "sample_id": sid,
-                "category": int(qa["category"]),
-                "category_name": CAT_NAMES[int(qa["category"])],
-                "question": qa["question"],
-                "gold": str(qa["answer"]),
+            lme_items.append({
+                "question_id": qid,
+                "question_type": e["question_type"],
+                "question_date": e.get("question_date", ""),
+                "question": e["question"],
+                "gold": str(e["answer"]),
                 "context": mem.context_text,
                 "retrieved_tokens": mem.estimated_tokens,
             })
-        print(f"  [ret locomo] {ci+1}/{len(locomo_data)} cache={len(embed_cache)} elapsed={time.time()-t_ret:.1f}s", flush=True)
-
-    # Retrieve LongMemEval-S
-    lme_items = []
-    for ei, e in enumerate(lme_data):
-        qid = e["question_id"]
-        st = OpenDreamStore.load(lme_store_dir / f"{qid}.json")
-        retr = HybridRetriever(st, embed_fn=embed_fn, rerank_fn=rerank_fn)
-        retr.rebuild_index()
-        mem = retr.retrieve(
-            e["question"],
-            top_k_facts=top_k_facts,
-            top_k_dossiers=top_k_dossiers,
-            top_k_turns=top_k_turns,
-            max_tokens=max_tokens,
-        )
-        lme_items.append({
-            "question_id": qid,
-            "question_type": e["question_type"],
-            "question_date": e.get("question_date", ""),
-            "question": e["question"],
-            "gold": str(e["answer"]),
-            "context": mem.context_text,
-            "retrieved_tokens": mem.estimated_tokens,
-        })
-        if (ei + 1) % 50 == 0 or (ei + 1) == len(lme_data):
-            print(f"  [ret lme] {ei+1}/{len(lme_data)} cache={len(embed_cache)} elapsed={time.time()-t_ret:.1f}s", flush=True)
+            if (ei + 1) % 50 == 0 or (ei + 1) == len(lme_data):
+                print(f"  [ret lme] {ei+1}/{len(lme_data)} cache={len(embed_cache)} elapsed={time.time()-t_ret:.1f}s", flush=True)
 
     print(f"Retrieval done in {time.time()-t_ret:.1f}s (LoCoMo={len(locomo_items)}, LME={len(lme_items)})", flush=True)
     del embedder, reranker
@@ -682,51 +686,51 @@ def eval_cloud(
         msgs.append({"role": "user", "content": usr_p})
         return r_tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
 
-    # Answer LoCoMo
-    locomo_ans_prompts = [
-        _r_fmt(LOCOMO_READER_PROMPT, f"MEMORIES:\n{it['context'] or '(none)'}\n\nQUESTION: {it['question']}")
-        for it in locomo_items
-    ]
-    locomo_ans_outs = r_llm.generate(locomo_ans_prompts, SamplingParams(temperature=0.0, max_tokens=320), use_tqdm=False)
+    # Answer & Judge LoCoMo
     locomo_ans_in = 0
     locomo_ans_out = 0
-    for it, o in zip(locomo_items, locomo_ans_outs):
-        locomo_ans_in += len(o.prompt_token_ids)
-        locomo_ans_out += len(o.outputs[0].token_ids)
-        it["prediction"] = extract_final_answer(o.outputs[0].text)
+    if run_locomo:
+        locomo_ans_prompts = [
+            _r_fmt(LOCOMO_READER_PROMPT, f"MEMORIES:\n{it['context'] or '(none)'}\n\nQUESTION: {it['question']}")
+            for it in locomo_items
+        ]
+        locomo_ans_outs = r_llm.generate(locomo_ans_prompts, SamplingParams(temperature=0.0, max_tokens=220), use_tqdm=False)
+        for it, o in zip(locomo_items, locomo_ans_outs):
+            locomo_ans_in += len(o.prompt_token_ids)
+            locomo_ans_out += len(o.outputs[0].token_ids)
+            it["prediction"] = extract_final_answer(o.outputs[0].text)
 
-    # Judge LoCoMo (exact Mem0 ACCURACY_PROMPT)
-    locomo_judge_prompts = [
-        _r_fmt(None, MEM0_ACCURACY_PROMPT.format(question=it["question"], gold_answer=it["gold"], generated_answer=it["prediction"]))
-        for it in locomo_items
-    ]
-    locomo_judge_outs = r_llm.generate(locomo_judge_prompts, SamplingParams(temperature=0.0, max_tokens=120), use_tqdm=False)
-    for it, o in zip(locomo_items, locomo_judge_outs):
-        it["correct"] = parse_judge_label(o.outputs[0].text)
-        it["judge_raw"] = o.outputs[0].text
+        locomo_judge_prompts = [
+            _r_fmt(None, MEM0_ACCURACY_PROMPT.format(question=it["question"], gold_answer=it["gold"], generated_answer=it["prediction"]))
+            for it in locomo_items
+        ]
+        locomo_judge_outs = r_llm.generate(locomo_judge_prompts, SamplingParams(temperature=0.0, max_tokens=120), use_tqdm=False)
+        for it, o in zip(locomo_items, locomo_judge_outs):
+            it["correct"] = parse_judge_label(o.outputs[0].text)
+            it["judge_raw"] = o.outputs[0].text
 
-    # Answer LongMemEval-S
-    lme_ans_prompts = [
-        _r_fmt(LME_READER_PROMPT, f"CURRENT_DATE: {it['question_date']}\nMEMORIES:\n{it['context'] or '(none)'}\n\nQUESTION: {it['question']}")
-        for it in lme_items
-    ]
-    lme_ans_outs = r_llm.generate(lme_ans_prompts, SamplingParams(temperature=0.0, max_tokens=384), use_tqdm=False)
+    # Answer & Judge LongMemEval-S
     lme_ans_in = 0
     lme_ans_out = 0
-    for it, o in zip(lme_items, lme_ans_outs):
-        lme_ans_in += len(o.prompt_token_ids)
-        lme_ans_out += len(o.outputs[0].token_ids)
-        it["prediction"] = extract_final_answer(o.outputs[0].text)
+    if run_lme:
+        lme_ans_prompts = [
+            _r_fmt(LME_READER_PROMPT, f"CURRENT_DATE: {it['question_date']}\nMEMORIES:\n{it['context'] or '(none)'}\n\nQUESTION: {it['question']}")
+            for it in lme_items
+        ]
+        lme_ans_outs = r_llm.generate(lme_ans_prompts, SamplingParams(temperature=0.0, max_tokens=320), use_tqdm=False)
+        for it, o in zip(lme_items, lme_ans_outs):
+            lme_ans_in += len(o.prompt_token_ids)
+            lme_ans_out += len(o.outputs[0].token_ids)
+            it["prediction"] = extract_final_answer(o.outputs[0].text)
 
-    # Judge LongMemEval-S (exact upstream evaluate_qa.py templates)
-    lme_judge_prompts = [
-        _r_fmt(None, get_anscheck_prompt(it["question_type"], it["question"], it["gold"], it["prediction"], abstention="_abs" in it["question_id"]))
-        for it in lme_items
-    ]
-    lme_judge_outs = r_llm.generate(lme_judge_prompts, SamplingParams(temperature=0.0, max_tokens=16), use_tqdm=False)
-    for it, o in zip(lme_items, lme_judge_outs):
-        it["correct"] = 1 if "yes" in o.outputs[0].text.lower() else 0
-        it["judge_raw"] = o.outputs[0].text
+        lme_judge_prompts = [
+            _r_fmt(None, get_anscheck_prompt(it["question_type"], it["question"], it["gold"], it["prediction"], abstention="_abs" in it["question_id"]))
+            for it in lme_items
+        ]
+        lme_judge_outs = r_llm.generate(lme_judge_prompts, SamplingParams(temperature=0.0, max_tokens=16), use_tqdm=False)
+        for it, o in zip(lme_items, lme_judge_outs):
+            it["correct"] = 1 if "yes" in o.outputs[0].text.lower() else 0
+            it["judge_raw"] = o.outputs[0].text
 
     print(f"Answer+Judge done in {time.time()-t_ans:.1f}s", flush=True)
 
@@ -763,19 +767,17 @@ def eval_cloud(
             "records": items,
         }
 
-    locomo_sum = _summarize(locomo_items, "category_name", locomo_ans_in, locomo_ans_out, write_stats["locomo_in"], write_stats["locomo_out"], "LoCoMo (1,540 Qs, Mem0 judge)")
-    lme_sum = _summarize(lme_items, "question_type", lme_ans_in, lme_ans_out, write_stats["lme_in"], write_stats["lme_out"], "LongMemEval-S (500 Qs)")
-
-    (results_dir / f"final_locomo_{store_tag}.json").write_text(json.dumps(locomo_sum, indent=2), encoding="utf-8")
-    (results_dir / f"final_longmemeval_{store_tag}.json").write_text(json.dumps(lme_sum, indent=2), encoding="utf-8")
+    short = {"tag": store_tag, "bench": bench, "elapsed_sec": round(time.time() - t0, 1)}
+    if run_locomo:
+        locomo_sum = _summarize(locomo_items, "category_name", locomo_ans_in, locomo_ans_out, write_stats["locomo_in"], write_stats["locomo_out"], "LoCoMo (1,540 Qs, Mem0 judge)")
+        (results_dir / f"final_locomo_{store_tag}_v3.json").write_text(json.dumps(locomo_sum, indent=2), encoding="utf-8")
+        short["locomo"] = {k: v for k, v in locomo_sum.items() if k != "records"}
+    if run_lme:
+        lme_sum = _summarize(lme_items, "question_type", lme_ans_in, lme_ans_out, write_stats["lme_in"], write_stats["lme_out"], "LongMemEval-S (500 Qs)")
+        (results_dir / f"final_longmemeval_{store_tag}_v3.json").write_text(json.dumps(lme_sum, indent=2), encoding="utf-8")
+    if run_lme:
+        short["longmemeval"] = {k: v for k, v in lme_sum.items() if k != "records"}
     vol.commit()
-
-    short = {
-        "tag": store_tag,
-        "elapsed_sec": round(time.time() - t0, 1),
-        "locomo": {k: v for k, v in locomo_sum.items() if k != "records"},
-        "longmemeval": {k: v for k, v in lme_sum.items() if k != "records"},
-    }
     print("\n=== FINAL CLOUD RESULTS ===", flush=True)
     print(json.dumps(short, indent=2), flush=True)
     return short

@@ -317,7 +317,7 @@ class HybridRetriever:
                 wr_scores = self.rerank_fn(question, w_texts)
                 w_cand_idx = [i for i, _ in sorted(zip(w_cand_idx, wr_scores), key=lambda x: x[1], reverse=True)]
 
-            # Apply per-session diversity cap so multiple sessions are represented
+            # Apply per-session diversity cap while PRESERVING descending reranker score order!
             sess_counts: Counter[str] = Counter()
             for i in w_cand_idx:
                 if len(selected_windows) >= top_k_turns:
@@ -329,12 +329,10 @@ class HybridRetriever:
                 sess_counts[sid] += 1
                 selected_windows.append(w)
 
-            # Sort windows chronologically for accurate counting/temporal reasoning
-            selected_windows.sort(key=lambda w: (w.get("date") or "9999", w.get("session_id") or ""))
-
-        # 4. Pack inside max_tokens budget (Dossiers + AtomicFacts + Dialogue Windows)
+        # 4. Pack inside max_tokens budget (Dossiers + AtomicFacts + highest-ranked Windows first!)
+        # Sort-AFTER-pack bug fix: NEVER sort windows chronologically before checking max_tokens!
         has_windows = len(selected_windows) > 0
-        win_reserve = int(max_tokens * 0.60) if has_windows else 0
+        win_reserve = int(max_tokens * 0.65) if has_windows else 0
         mem_budget = max_tokens - win_reserve
 
         blocks: list[str] = []
@@ -371,15 +369,24 @@ class HybridRetriever:
             blocks.append("## Relevant Memories\n" + "\n".join(fact_lines))
 
         if selected_windows:
-            win_lines: list[str] = []
+            # Pack highest-ranked windows first (uses any leftover budget from dossiers/facts up to max_tokens!)
+            kept_windows: list[dict] = []
             for w in selected_windows:
                 dt = w.get("date") or ""
                 header = f"[{dt} | {w.get('session_id', '')}]" if dt else f"[{w.get('session_id', '')}]"
                 entry = f"{header}\n{w['text']}"
                 t = estimate_tokens(entry)
                 if used_tokens + t <= max_tokens:
-                    win_lines.append(entry)
+                    kept_windows.append(w)
                     used_tokens += t
+
+            # NOW sort ONLY the kept windows chronologically for counting & temporal ordering
+            kept_windows.sort(key=lambda w: (w.get("date") or "9999", w.get("session_id") or ""))
+            win_lines = []
+            for w in kept_windows:
+                dt = w.get("date") or ""
+                header = f"[{dt} | {w.get('session_id', '')}]" if dt else f"[{w.get('session_id', '')}]"
+                win_lines.append(f"{header}\n{w['text']}")
             if win_lines:
                 blocks.append("## Exact Conversation Excerpts (chronological)\n" + "\n---\n".join(win_lines))
 
