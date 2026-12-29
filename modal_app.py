@@ -272,6 +272,29 @@ def train_dreamer1(
     return stats
 
 
+@app.function(image=image, gpu="H100", volumes={"/vol": vol}, timeout=900)
+def merge_sft_adapter(base_model: str = BASE_MODEL) -> dict:
+    """Fast ~25s merge of trained SFT LoRA adapter into /vol/checkpoints/dreamer1-7b-merged."""
+    import time
+    import torch
+    from peft import PeftModel
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    t0 = time.time()
+    sft_adapter = Path("/vol/checkpoints/dreamer1-sft/adapter")
+    merged_dir = Path("/vol/checkpoints/dreamer1-7b-merged")
+    merged_dir.mkdir(parents=True, exist_ok=True)
+    tok = AutoTokenizer.from_pretrained(base_model, trust_remote_code=True)
+    base = AutoModelForCausalLM.from_pretrained(base_model, dtype=torch.bfloat16, device_map="auto", trust_remote_code=True)
+    merged = PeftModel.from_pretrained(base, str(sft_adapter)).merge_and_unload()
+    merged.save_pretrained(str(merged_dir), safe_serialization=True)
+    tok.save_pretrained(str(merged_dir))
+    vol.commit()
+    info = {"merged_dir": str(merged_dir), "elapsed_sec": round(time.time() - t0, 1)}
+    print("MERGE_DONE:", info, flush=True)
+    return info
+
+
 @app.function(image=image, gpu="H100", volumes={"/vol": vol}, timeout=3600)
 def eval_cloud(
     skip_ingest: bool = False,
