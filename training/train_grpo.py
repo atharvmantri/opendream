@@ -128,7 +128,9 @@ def score_rollout(completion: str, gold_ops: list[dict], source_text: str) -> fl
     return float(recall_term - density_penalty - halluc_penalty + brevity_bonus)
 
 
-def build_grpo_dataset(sft_jsonl: str, tokenizer) -> Dataset:
+def build_grpo_dataset(sft_jsonl: str, tokenizer):
+    from datasets import Dataset
+
     prompts = []
     gold_ops_list = []
     sources = []
