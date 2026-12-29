@@ -15,9 +15,11 @@ Open-source **dual-tier bitemporal memory engine** and fine-tuned **`Dreamer-1-7
 
 ## Headline Numbers (see [BENCHMARKS.md](BENCHMARKS.md))
 
-- **LoCoMo (1,540 Qs, Mem0 judge)**: **84.42%** (v2) at **`$0.00714/task`** (Sonnet 5.5 rates — **3.9× cheaper** than Supermemory Learner-1's `$0.028`) / **`$0.00036/task`** (32B API) / **`$0.00/task`** self-hosted. `single-hop`: **90.01%**.
-- **LongMemEval-S (500 Qs, clean ablation)**: `Dreamer-1-7B` beats base `Qwen2.5-7B-Instruct` on accuracy (**56.4% vs 55.6%**, `+5.35%` assistant, `+2.86%` user, `+2.56%` knowledge-update) while cutting write tokens by **4.52×** (`$0.00451/task` vs `$0.00615/task`).
-- **v3 sort-after-pack + `window_size=1` fix** is committed (`45a1c66`) and unit-tested (`9/9` passing); v3 cloud rerun was halted by Modal's `$30.00` workspace cap with 1 request left on LoCoMo.
+- **LoCoMo (1,540 Qs, Mem0 judge)**: **`84.42%`** (`Dreamer-1-7B v1` + `72B-AWQ`, **`$0.00714/task`** Sonnet rates — **3.9× cheaper** than Learner-1) / **`82.79%`** (`Dreamer-1-7B v2` + tiny `14B-AWQ`, `temporal: 80.4%`, **`$0.00045/task`** open API / **`$0.00/task`** self-hosted).
+- **LongMemEval-S (500 Qs)**: **`63.00%`** (`Dreamer-1-7B v2` + fixed v3 sort-after-pack + `14B-AWQ`, **+6.6 pts** over v1 `56.4%`, `single-session-user: 88.6%`, `knowledge-update: 79.5%`, `multi-session: 51.9%`, `single-session-preference: 36.7%`).
+- **Write efficiency**: `Dreamer-1-7B` uses **4.52× fewer write output tokens** than base `Qwen2.5-7B-Instruct` on LongMemEval-S (`1.19M` vs `5.37M`).
+- **Open-source & self-hostable**: `$0.00/task` with local Ollama/GGUF. Trained on 101 messy non-template **OpenDojo** worlds + 1,000 structured synthetic examples (zero overlap with LoCoMo/LongMemEval).
+- **Live dashboard**: `python3 scripts/dashboard_server.py` → `http://127.0.0.1:4899` (progress bar, ETA, realtime Modal cost ticker, live logs).
 
 ## Quickstart
 
