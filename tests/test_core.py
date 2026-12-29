@@ -1,0 +1,155 @@
+"""Unit tests for OpenDream core engine."""
+
+from pathlib import Path
+
+from opendream.cost import CostTracker
+from opendream.dreamer import parse_delta_ops
+from opendream.gate import filter_turns, is_filler_turn
+from opendream.retriever import HybridRetriever
+from opendream.schema import DeltaOp, EntityDossier, MemoryKind, OpType, SessionTurn
+from opendream.store import OpenDreamStore
+from opendream.temporal import anchor_relative_dates, parse_session_date, parse_temporal_intent
+
+
+def test_parse_session_date_formats() -> None:
+    assert parse_session_date("1:56 pm on 8 May, 2023").isoformat() == "2023-05-08"
+    assert parse_session_date("2023/05/20 (Sat) 02:21").isoformat() == "2023-05-20"
+    assert parse_session_date("2024-07-14T09:00:00Z").isoformat() == "2024-07-14"
+    assert parse_session_date("May 8th, 2023").isoformat() == "2023-05-08"
+
+
+def test_anchor_relative_dates() -> None:
+    out, primary = anchor_relative_dates("I went to the dentist yesterday.", "8 May, 2023")
+    assert "2023-05-07" in out
+    assert primary == "2023-05-07"
+
+    out2, p2 = anchor_relative_dates("We moved here two months ago.", "2023-05-08")
+    assert "2023-03" in out2
+    assert p2 == "2023-03"
+
+    out3, p3 = anchor_relative_dates("I visited Japan last year.", "8 May, 2023")
+    assert "2022" in out3
+    assert p3 == "2022"
+
+
+def test_temporal_intent() -> None:
+    assert parse_temporal_intent("Where does Alice currently live?").mode == "latest"
+    assert parse_temporal_intent("When did Alice move to Boston?").mode == "history"
+    assert parse_temporal_intent("Where did Alice used to live before Boston?").mode == "history"
+    assert parse_temporal_intent("What happened first, the trip or the job?").asks_order is True
+
+
+def test_tier0_gate_skips_filler() -> None:
+    assert is_filler_turn(SessionTurn(speaker="A", text="Thanks so much!")) is True
+    assert is_filler_turn(SessionTurn(speaker="A", text="haha cool")) is True
+    assert is_filler_turn(SessionTurn(speaker="A", text="I moved to Seattle yesterday.")) is False
+    assert is_filler_turn(SessionTurn(speaker="A", text="Look!", caption="a golden retriever")) is False
+
+    kept, skipped, total = filter_turns([
+        SessionTurn(speaker="A", text="hey!"),
+        SessionTurn(speaker="B", text="I adopted a rescue dog named Milo last week."),
+        SessionTurn(speaker="A", text="awesome!"),
+    ])
+    assert total == 3
+    assert skipped == 2
+    assert len(kept) == 1
+    assert "Milo" in kept[0].text
+
+
+def test_bitemporal_store_and_supersession(tmp_path: Path) -> None:
+    store = OpenDreamStore("test")
+    w1 = store.apply_ops(
+        [
+            DeltaOp(
+                op=OpType.ADD,
+                entity="Alice",
+                predicate="city",
+                fact="Alice lives in Austin, Texas.",
+                event_date="2023-01-10",
+            )
+        ],
+        session_date="2023-01-10",
+    )
+    assert len(w1) == 1
+    old_id = w1[0].id
+    assert store.facts[old_id].active is True
+
+    # Near-duplicate ADD should be suppressed
+    dup = store.apply_ops(
+        [
+            DeltaOp(
+                op=OpType.ADD,
+                entity="Alice",
+                predicate="city",
+                fact="Alice lives in Austin Texas",
+                event_date="2023-01-10",
+            )
+        ],
+        session_date="2023-01-10",
+    )
+    assert len(dup) == 0
+
+    # UPDATE supersedes old fact while keeping it for historical queries
+    w2 = store.apply_ops(
+        [
+            DeltaOp(
+                op=OpType.UPDATE,
+                entity="Alice",
+                predicate="city",
+                fact="Alice moved to Seattle, Washington.",
+                event_date="2023-09-01",
+                target_id=old_id,
+            )
+        ],
+        session_date="2023-09-01",
+    )
+    assert len(w2) == 1
+    assert store.facts[old_id].active is False
+    assert store.facts[old_id].valid_to == "2023-09-01"
+    assert store.facts[old_id].superseded_by == w2[0].id
+    assert store.facts[w2[0].id].supersedes == old_id
+
+    # Save/load round-trip
+    path = tmp_path / "store.json"
+    store.save(path)
+    loaded = OpenDreamStore.load(path)
+    assert loaded.active_fact_count() == 1
+    assert len(loaded.facts) == 2
+
+    # Retriever should prefer Seattle on "currently" query and include Austin on "used to" query
+    loaded.set_dossier(
+        EntityDossier(
+            entity="Alice",
+            summary="Alice is currently living in Seattle after moving from Austin in September 2023.",
+            timeline=["2023-01-10: lived in Austin", "2023-09-01: moved to Seattle"],
+        )
+    )
+    retr = HybridRetriever(loaded)
+    res_now = retr.retrieve("Where does Alice currently live?", top_k_facts=4, max_tokens=600)
+    assert "Seattle" in res_now.context_text
+    assert res_now.estimated_tokens <= 600
+    assert res_now.facts[0].id == w2[0].id
+
+    res_hist = retr.retrieve("Where did Alice used to live before Seattle?", top_k_facts=4, max_tokens=600)
+    assert "Austin" in res_hist.context_text
+
+
+def test_parse_delta_ops_handles_fences() -> None:
+    raw = '```json\n{"ops":[{"op":"ADD","entity":"Bob","predicate":"pet","fact":"Bob owns a cat named Luna.","kind":"fact","event_date":"2024-02-01"}]}\n```'
+    ops = parse_delta_ops(raw)
+    assert len(ops) == 1
+    assert ops[0].entity == "Bob"
+    assert ops[0].event_date == "2024-02-01"
+
+
+def test_cost_tracker() -> None:
+    ct = CostTracker(writer_model="qwen2.5-7b-api", answer_model="claude-sonnet-5-5")
+    ct.write_bucket.add(10000, 1000)
+    ct.answer_bucket.add(1000, 100)
+    ct.total_retrieved_tokens = 900
+    ct.num_questions = 1
+    s = ct.summary(writer_self_hosted=False)
+    assert s["cost_per_task_usd"] < 0.010
+    assert s["self_hosted_write_cost_usd"] == 0.0
+    s_local = ct.summary(writer_self_hosted=True)
+    assert s_local["write_cost_usd_total"] == 0.0
