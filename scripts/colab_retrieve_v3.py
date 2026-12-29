@@ -141,11 +141,13 @@ def run_locomo(emb: GlobalEmbedder, reranker: CrossEncoder, data_path: str, out_
                 if t.get("blip_caption"):
                     line += f" [shared photo: {t['blip_caption']}]"
                 lines.append(line)
-            if len(lines) <= 2:
+            if len(lines) <= 4:
                 windows.append({"session_id": f"session_{idx}", "date": iso, "idx": 0, "text": "\n".join(lines)})
             else:
-                for start in range(0, len(lines) - 1, 1):
-                    windows.append({"session_id": f"session_{idx}", "date": iso, "idx": start, "text": "\n".join(lines[start : start + 2])})
+                for start in range(0, len(lines) - 3, 2):
+                    windows.append({"session_id": f"session_{idx}", "date": iso, "idx": start, "text": "\n".join(lines[start : start + 4])})
+                if (len(lines) - 4) % 2 != 0:
+                    windows.append({"session_id": f"session_{idx}", "date": iso, "idx": len(lines) - 4, "text": "\n".join(lines[-4:])})
 
         win_texts = [f"[{w['date']}] {w['text']}" for w in windows]
         w_emb = emb.encode(win_texts)
@@ -170,7 +172,7 @@ def run_locomo(emb: GlobalEmbedder, reranker: CrossEncoder, data_path: str, out_
             rs = reranker.predict(pairs, batch_size=128, show_progress_bar=False)
             ranked = [i for i, _ in sorted(zip(cand_idx, rs), key=lambda x: x[1], reverse=True)]
 
-            # Deduplicate adjacent overlapping windows & cap per session=3
+            # Deduplicate overlapping 4-turn windows & cap per session=4
             picked = []
             sess_cnt: Counter[str] = Counter()
             seen_pos: set[tuple[str, int]] = set()
@@ -179,12 +181,12 @@ def run_locomo(emb: GlobalEmbedder, reranker: CrossEncoder, data_path: str, out_
                 key_s = w["session_id"]
                 if sess_cnt[key_s] >= 4:
                     continue
-                if (key_s, w["idx"] - 1) in seen_pos or (key_s, w["idx"] + 1) in seen_pos:
+                if (key_s, w["idx"]) in seen_pos:
                     continue
                 seen_pos.add((key_s, w["idx"]))
                 sess_cnt[key_s] += 1
                 picked.append(w)
-                if len(picked) >= 18:
+                if len(picked) >= 14:
                     break
 
             ctx, rtok = pack_sort_after(picked, max_tokens=max_tokens)
@@ -226,13 +228,19 @@ def run_longmemeval(emb: GlobalEmbedder, reranker: CrossEncoder, data_path: str,
                 raw_txt = (t.get("content") or "").strip()
                 if not raw_txt:
                     continue
-                # Anchor relative dates on user turns cleanly
+                # Anchor relative dates on user turns cleanly & keep short adjacent reply attached
                 if role == "user":
                     txt, _ = anchor_relative_dates(raw_txt[:1000], iso)
-                    items.append({"session_id": s_id, "date": iso, "idx": ti, "role": role, "text": f"user: {txt}"})
+                    paired = f"user: {txt}"
+                    if ti + 1 < len(s_turns):
+                        nxt = s_turns[ti + 1]
+                        nxt_txt = (nxt.get("content") or "").strip()
+                        if nxt.get("role") == "assistant" and 0 < len(nxt_txt) <= 400:
+                            paired += f"\nassistant: {nxt_txt}"
+                    items.append({"session_id": s_id, "date": iso, "idx": ti, "role": role, "text": paired})
                 else:
                     # Keep concise snippet of assistant turn so single-session-assistant is indexed too
-                    txt = raw_txt[:700]
+                    txt = raw_txt[:800]
                     items.append({"session_id": s_id, "date": iso, "idx": ti, "role": role, "text": f"assistant: {txt}"})
 
         if not items:
