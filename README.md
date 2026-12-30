@@ -203,4 +203,4 @@ BENCHMARKS.md   the full benchmark log, including what didn't work
 
 ## License
 
-MIT
+[MIT](LICENSE)
