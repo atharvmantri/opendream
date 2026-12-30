@@ -21,6 +21,7 @@ PORT = 4899
 
 # Published Modal L40S pricing ($1.95/hr) + CPU container (~$0.14/hr)
 GPU_RATE_PER_HR = {
+    "2X L40S": 3.90,
     "L40S": 1.95,
     "H100": 3.95,
     "A100": 2.10,
@@ -279,20 +280,24 @@ def _tail_file(path_str: str | None, n_lines: int = 40) -> str:
 
 
 def _infer_stage_pct(log_tail: str, fallback_pct: float) -> tuple[float, str]:
-    """Parse live progress lines from active Modal L40S logs."""
-    m = re.findall(r"(\d+)%\|", log_tail)
+    """Parse live progress lines from active Modal L40S logs (ignoring CUDA graph/weight loads)."""
+    filtered = "\n".join(
+        ln for ln in log_tail.splitlines()
+        if not any(noise in ln for noise in ("Capturing CUDA graphs", "Loading weights", "Loading safetensors"))
+    )
+    m = re.findall(r"(\d+)%\|", filtered)
     if m:
         pct = float(m[-1])
         return pct, f"live {int(pct)}%"
-    m_op = re.findall(r"\[opendojo\] session (\d+)/(\d+)", log_tail)
+    m_op = re.findall(r"\[opendojo\] session (\d+)/(\d+)", filtered)
     if m_op:
         a, b = map(int, m_op[-1])
         return round(25 + 75 * a / max(1, b), 1), f"session {a}/{b}"
-    m_lme = re.findall(r"\[ret lme\] (\d+)/(\d+)", log_tail)
+    m_lme = re.findall(r"\[(?:v\d+ )?ret lme\] (\d+)/(\d+)", filtered)
     if m_lme:
         a, b = map(int, m_lme[-1])
         return round(45 + 30 * a / max(1, b), 1), f"retrieve lme {a}/{b}"
-    m_loc = re.findall(r"\[ret locomo\] (\d+)/(\d+)", log_tail)
+    m_loc = re.findall(r"\[(?:v\d+ )?ret locomo\] (\d+)/(\d+)", filtered)
     if m_loc:
         a, b = map(int, m_loc[-1])
         return round(30 + 15 * a / max(1, b), 1), f"retrieve locomo {a}/{b}"
@@ -318,12 +323,16 @@ def build_payload() -> dict:
     log_tail = _tail_file(data.get("log_path"), 45)
     stage_pct, note = _infer_stage_pct(log_tail, float(data.get("stage_percent", 0.0)))
     overall_pct = float(data.get("percent", 0.0))
+    raw_eta = data.get("eta_sec")
     if note and data.get("stage_weight") and data.get("stage_base_pct") is not None:
-        overall_pct = min(99.0, float(data["stage_base_pct"]) + float(data["stage_weight"]) * (stage_pct / 100.0))
+        overall_pct = min(98.0, float(data["stage_base_pct"]) + float(data["stage_weight"]) * (stage_pct / 100.0))
+    elif is_running and raw_eta is not None and float(raw_eta) > 0:
+        frac = min(1.0, stage_elapsed / max(1.0, float(raw_eta)))
+        overall_pct = min(98.0, overall_pct + (98.0 - overall_pct) * frac)
 
-    eta_sec = data.get("eta_sec")
-    if is_running and overall_pct > 2.0 and elapsed > 10.0:
-        eta_sec = max(10.0, elapsed * (100.0 - overall_pct) / overall_pct)
+    eta_sec = None
+    if raw_eta is not None:
+        eta_sec = max(0.0, float(raw_eta) - stage_elapsed) if is_running else 0.0
 
     return {
         "status": data.get("status", "running"),
