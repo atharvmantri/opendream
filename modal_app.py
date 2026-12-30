@@ -3249,3 +3249,113 @@ def run_v9_lme_parallel(n_shards: int = 4, writer_model: str = "/vol/checkpoints
     for k, v in by_cat.items():
         print(f"  {k:28s}: {v['correct']}/{v['total']} ({100*v['accuracy']:.1f}%)", flush=True)
     return {k: v for k, v in res.items() if k != "records"}
+
+
+@app.function(image=image, gpu=GPU_TYPE, volumes={"/vol": vol}, timeout=1800)
+def eval_v9_qwen3_from_shards(
+    n_shards: int = 4,
+    reader_model: str = "Qwen/Qwen3-32B-FP8",
+) -> dict:
+    """Fast (~4 min) Qwen3-32B-FP8 2-Hop open-source eval over already-committed contexts_v9_lme_shard*.json."""
+    import re
+    import sys
+    import time
+    from vllm import LLM, SamplingParams
+
+    sys.path.insert(0, "/app")
+    from scripts.eval_longmemeval import get_anscheck_prompt
+    from scripts.eval_opendream_v4_2hop import FINAL_LME_SYS, HOP1_LME_SYS
+
+    t0 = time.time()
+    results_dir = Path("/vol/results")
+    lme_items = []
+    win = wout = 0
+    for si in range(n_shards):
+        cd = json.loads((results_dir / f"contexts_v9_lme_shard{si}.json").read_text(encoding="utf-8"))
+        lme_items.extend(cd.get("lme", []))
+        win += cd.get("write_in", 0)
+        wout += cd.get("write_out", 0)
+    print(f"[qwen3 from shards] Loaded {len(lme_items)} items", flush=True)
+
+    r_llm = LLM(model=reader_model, gpu_memory_utilization=0.92, max_model_len=8192, trust_remote_code=True)
+    r_tok = r_llm.get_tokenizer()
+
+    def _rf(sp, up, max_in: int = 7600):
+        msgs = ([{"role": "system", "content": sp}] if sp else []) + [{"role": "user", "content": up}]
+        try:
+            txt = r_tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True, enable_thinking=False)
+        except TypeError:
+            txt = r_tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
+        ids = r_tok.encode(txt)
+        if len(ids) > max_in:
+            txt = r_tok.decode(ids[:max_in])
+        return txt
+
+    def _strip_think(txt: str) -> str:
+        return re.sub(r"<think>.*?</think>", "", txt, flags=re.S).strip()
+
+    lme_rules = "\n- IMPORTANT: Trust the pre-computed (X days / Y weeks / Z months before CURRENT_DATE) annotations for all date math. If a fact, number, or location changed across dates, report ONLY the LATEST date's value."
+    hop1_sys = HOP1_LME_SYS + lme_rules + '\n- For ANY counting/total/order/preference/update question where another session might exist, output ONLY: `NEED_MORE: <keywords>`.'
+    final_sys = FINAL_LME_SYS + lme_rules
+
+    m_h1 = r_llm.generate([_rf(hop1_sys, f"CURRENT_DATE: {it['question_date']}\nEXCERPTS:\n{it['context'] or '(none)'}\n\nQUESTION: {it['question']}") for it in lme_items], SamplingParams(temperature=0.0, max_tokens=320), use_tqdm=False)
+    m_in = m_out = m_h2_cnt = 0
+    mh2_jobs = []
+    for i, (it, o) in enumerate(zip(lme_items, m_h1)):
+        m_in += len(o.prompt_token_ids)
+        m_out += len(o.outputs[0].token_ids)
+        txt = _strip_think(o.outputs[0].text)
+        if "NEED_MORE:" in txt.upper():
+            m_h2_cnt += 1
+            merged_ctx = f"{it['context']}\n\n## Additional Retrieved Excerpts (Dense Hop 2)\n{it.get('dense_pool', '')}" if it.get("dense_pool") else it["context"]
+            mh2_jobs.append((i, _rf(final_sys, f"CURRENT_DATE: {it['question_date']}\nEXCERPTS:\n{merged_ctx}\n\nQUESTION: {it['question']}")))
+        else:
+            it["prediction"] = txt
+    if mh2_jobs:
+        mh2_outs = r_llm.generate([p for _, p in mh2_jobs], SamplingParams(temperature=0.0, max_tokens=380), use_tqdm=False)
+        for (i, _), o in zip(mh2_jobs, mh2_outs):
+            m_in += len(o.prompt_token_ids)
+            m_out += len(o.outputs[0].token_ids)
+            lme_items[i]["prediction"] = _strip_think(o.outputs[0].text)
+
+    m_jdg = r_llm.generate([_rf(None, get_anscheck_prompt(it["question_type"], it["question"], it["gold"], it["prediction"], abstention="_abs" in it["question_id"])) for it in lme_items], SamplingParams(temperature=0.0, max_tokens=16), use_tqdm=False)
+    out_recs = []
+    for it, o in zip(lme_items, m_jdg):
+        jt = _strip_think(o.outputs[0].text).lower()
+        r = dict(it)
+        r.pop("dense_pool", None)
+        r["correct"] = 1 if "yes" in jt else 0
+        r["judge_raw"] = jt
+        out_recs.append(r)
+
+    n = len(out_recs)
+    ok = sum(x["correct"] for x in out_recs)
+    by_cat = {}
+    for k in sorted(set(x["question_type"] for x in out_recs)):
+        sub = [x for x in out_recs if x["question_type"] == k]
+        by_cat[k] = {"correct": sum(x["correct"] for x in sub), "total": len(sub), "accuracy": round(sum(x["correct"] for x in sub) / len(sub), 4)}
+    w_cost = (win / 1e6) * 0.05 + (wout / 1e6) * 0.10
+    a_open = (m_in / 1e6) * 0.15 + (m_out / 1e6) * 0.40
+    res = {
+        "benchmark": f"LongMemEval-S (Dreamer-1-7B v2 + OpenDream v9, {reader_model})",
+        "reader_model": reader_model,
+        "total_questions": n,
+        "total_correct": ok,
+        "overall_accuracy": round(ok / max(1, n), 4),
+        "hop2_rate": round(m_h2_cnt / max(1, n), 4),
+        "by_category": by_cat,
+        "cost_per_task_open_api_usd": round((w_cost + a_open) / max(1, n), 5),
+        "cost_per_task_self_hosted_usd": 0.0,
+        "write_input_tokens": win,
+        "write_output_tokens": wout,
+        "answer_input_tokens": m_in,
+        "answer_output_tokens": m_out,
+        "elapsed_sec": round(time.time() - t0, 1),
+        "records": out_recs,
+    }
+    (results_dir / "final_longmemeval_dreamer1_v9_qwen3_32b.json").write_text(json.dumps(res, indent=2), encoding="utf-8")
+    vol.commit()
+    print(f"\n=== V9 OPEN-SOURCE LME-S ({reader_model}) ===\nOverall: {ok}/{n} ({100*ok/max(1,n):.2f}%) | hop2={100*m_h2_cnt/max(1,n):.1f}% | $/q(open)=${res['cost_per_task_open_api_usd']:.5f} | $/q(self-hosted)=$0.00000 | elapsed={time.time()-t0:.1f}s", flush=True)
+    for k, v in by_cat.items():
+        print(f"  {k:28s}: {v['correct']}/{v['total']} ({100*v['accuracy']:.1f}%)", flush=True)
+    return {k: v for k, v in res.items() if k != "records"}
