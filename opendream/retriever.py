@@ -19,7 +19,7 @@ import numpy as np
 from opendream.cost import estimate_tokens
 from opendream.schema import AtomicFact, EntityDossier, MemoryQueryResult
 from opendream.store import OpenDreamStore, _norm_entity
-from opendream.temporal import parse_temporal_intent
+from opendream.temporal import format_relative_offset, parse_temporal_intent
 
 _STOPWORDS = {
     "a", "an", "the", "is", "are", "was", "were", "be", "been", "being",
@@ -168,8 +168,12 @@ class HybridRetriever:
         self._idf, self._avgdl = _build_bm25_index(self._docs)
         self._embeddings = self._embed_matrix(raw_texts)
 
-        # Index anchored dialogue windows from store.turns (stride=2 halves embeddings with full coverage)
-        self._windows = _build_dialogue_windows(self.store.turns, window_size=self.window_size, stride=self.window_size)
+        # Index anchored dialogue windows from store.turns (overlapping stride=window_size//2 for multi-turn windows)
+        self._windows = _build_dialogue_windows(
+            self.store.turns,
+            window_size=self.window_size,
+            stride=max(1, self.window_size // 2),
+        )
         win_texts = [f"[{w['date']}] {w['text']}" if w["date"] else w["text"] for w in self._windows]
         self._win_docs = [_tokenize(t) for t in win_texts]
         self._win_idf, self._win_avgdl = _build_bm25_index(self._win_docs)
@@ -187,6 +191,8 @@ class HybridRetriever:
         max_tokens: int = 2200,
         max_per_session: int = 2,
         extra_queries: Optional[list[str]] = None,
+        always_include_dossiers: bool = False,
+        reference_date: Optional[str] = None,
     ) -> MemoryQueryResult:
         if (
             self._indexed_fact_count != len(self.store.facts)
@@ -223,6 +229,19 @@ class HybridRetriever:
                 dossier_scores.append((score, d))
         dossier_scores.sort(key=lambda x: x[0], reverse=True)
         selected_dossiers = [d for _, d in dossier_scores[:top_k_dossiers]]
+        if always_include_dossiers and len(selected_dossiers) < top_k_dossiers:
+            selected_keys = {_norm_entity(d.entity) for d in selected_dossiers}
+            # Prefer "user" dossier first when filling unconditionally
+            ordered_items = sorted(
+                self.store.dossiers.items(),
+                key=lambda kv: (0 if kv[0] == "user" else 1, kv[0]),
+            )
+            for key, d in ordered_items:
+                if len(selected_dossiers) >= top_k_dossiers:
+                    break
+                if d.summary and key not in selected_keys:
+                    selected_dossiers.append(d)
+                    selected_keys.add(key)
 
         # 2. Score Tier-1 AtomicFacts (max over original + sub-queries)
         expanded: list[str] = []
@@ -348,11 +367,16 @@ class HybridRetriever:
 
         kept_facts: list[AtomicFact] = []
         fact_lines: list[str] = []
+
+        def _fmt_fact_line(f: AtomicFact) -> str:
+            offset = format_relative_offset(f.event_date or f.session_date, reference_date) if reference_date else ""
+            return f"- {f.render_compact()}{offset}"
+
         for fid in expanded:
             if len(kept_facts) >= top_k_facts:
                 break
             f = self.store.facts[fid]
-            line = f"- {f.render_compact()}"
+            line = _fmt_fact_line(f)
             t = estimate_tokens(line)
             if used_tokens + t > mem_budget:
                 continue
@@ -363,18 +387,22 @@ class HybridRetriever:
 
         if intent.asks_when or intent.asks_order:
             kept_facts.sort(key=lambda f: (f.event_date or f.session_date or "9999", f.id))
-            fact_lines = [f"- {f.render_compact()}" for f in kept_facts]
+            fact_lines = [_fmt_fact_line(f) for f in kept_facts]
 
         if fact_lines:
             blocks.append("## Relevant Memories\n" + "\n".join(fact_lines))
 
         if selected_windows:
+            def _fmt_win(w: dict) -> str:
+                dt = w.get("date") or ""
+                offset = format_relative_offset(dt, reference_date) if (reference_date and dt) else ""
+                header = f"[{dt}{offset} | {w.get('session_id', '')}]" if dt else f"[{w.get('session_id', '')}]"
+                return f"{header}\n{w['text']}"
+
             # Pack highest-ranked windows first (uses any leftover budget from dossiers/facts up to max_tokens!)
             kept_windows: list[dict] = []
             for w in selected_windows:
-                dt = w.get("date") or ""
-                header = f"[{dt} | {w.get('session_id', '')}]" if dt else f"[{w.get('session_id', '')}]"
-                entry = f"{header}\n{w['text']}"
+                entry = _fmt_win(w)
                 t = estimate_tokens(entry)
                 if used_tokens + t <= max_tokens:
                     kept_windows.append(w)
@@ -382,11 +410,7 @@ class HybridRetriever:
 
             # NOW sort ONLY the kept windows chronologically for counting & temporal ordering
             kept_windows.sort(key=lambda w: (w.get("date") or "9999", w.get("session_id") or ""))
-            win_lines = []
-            for w in kept_windows:
-                dt = w.get("date") or ""
-                header = f"[{dt} | {w.get('session_id', '')}]" if dt else f"[{w.get('session_id', '')}]"
-                win_lines.append(f"{header}\n{w['text']}")
+            win_lines = [_fmt_win(w) for w in kept_windows]
             if win_lines:
                 blocks.append("## Exact Conversation Excerpts (chronological)\n" + "\n---\n".join(win_lines))
 

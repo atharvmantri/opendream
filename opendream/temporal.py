@@ -285,3 +285,20 @@ def parse_temporal_intent(question: str) -> TemporalIntent:
         asks_when=asks_when,
         asks_order=asks_order,
     )
+
+
+def format_relative_offset(event_iso: Optional[str], ref_iso: Optional[str]) -> str:
+    """Return a deterministic human-readable offset between event_iso and ref_iso.
+
+    Returns "" if either date is missing or unparseable.
+    """
+    ev = parse_session_date(event_iso)
+    ref = parse_session_date(ref_iso)
+    if ev is None or ref is None:
+        return ""
+    delta = (ref - ev).days
+    if delta == 0:
+        return " (same day as CURRENT_DATE)"
+    if delta > 0:
+        return f" ({delta} days / {delta/7:.1f} weeks / {delta/30.44:.1f} months before CURRENT_DATE)"
+    return f" ({-delta} days after CURRENT_DATE)"

@@ -8,7 +8,7 @@ from opendream.gate import filter_turns, is_filler_turn
 from opendream.retriever import HybridRetriever
 from opendream.schema import DeltaOp, EntityDossier, MemoryKind, OpType, SessionTurn
 from opendream.store import OpenDreamStore
-from opendream.temporal import anchor_relative_dates, parse_session_date, parse_temporal_intent
+from opendream.temporal import anchor_relative_dates, format_relative_offset, parse_session_date, parse_temporal_intent
 
 
 def test_parse_session_date_formats() -> None:
@@ -179,3 +179,67 @@ def test_cost_tracker() -> None:
     assert s["self_hosted_write_cost_usd"] == 0.0
     s_local = ct.summary(writer_self_hosted=True)
     assert s_local["write_cost_usd_total"] == 0.0
+
+
+def test_format_relative_offset() -> None:
+    assert format_relative_offset("2023-05-30", "2023/05/30 (Tue) 23:40") == " (same day as CURRENT_DATE)"
+    past = format_relative_offset("2023-05-16", "2023-05-30")
+    assert "14 days" in past and "2.0 weeks" in past and "before CURRENT_DATE" in past
+    fut = format_relative_offset("2023-06-05", "2023-05-30")
+    assert fut == " (6 days after CURRENT_DATE)"
+    assert format_relative_offset(None, "2023-05-30") == ""
+    assert format_relative_offset("not-a-date", "2023-05-30") == ""
+
+
+def test_overlapping_windows_stride() -> None:
+    store = OpenDreamStore("overlap_test")
+    store.turns = [
+        {"session_id": "s1", "date": "2023-05-01", "speaker": "A", "text": f"A: turn {i}"}
+        for i in range(6)
+    ]
+    retr = HybridRetriever(store, window_size=4)
+    retr.rebuild_index()
+    # 6 turns, window_size=4, stride=2 -> windows [0..3], [2..5]
+    assert len(retr._windows) == 2
+    assert "turn 2" in retr._windows[0]["text"] and "turn 2" in retr._windows[1]["text"]
+
+
+def test_always_include_dossiers_and_reference_date() -> None:
+    store = OpenDreamStore("dossier_ref_test")
+    store.set_dossier(
+        EntityDossier(
+            entity="user",
+            summary="User prefers Sony-compatible photography gear and boutique hotels.",
+            preferences=["Sony E-mount lenses", "rooftop views"],
+        )
+    )
+    store.apply_ops(
+        [
+            DeltaOp(
+                op=OpType.ADD,
+                entity="user",
+                predicate="event",
+                fact="User attended the Nordstrom sale.",
+                event_date="2022-11-17",
+            )
+        ],
+        session_date="2022-11-17",
+    )
+    store.turns = [
+        {"session_id": "s1", "date": "2022-11-17", "speaker": "user", "text": "user: I went to the Nordstrom sale today."},
+    ]
+    retr = HybridRetriever(store, window_size=1)
+    # Query has zero keyword overlap with "user" dossier ("Miami")
+    res = retr.retrieve(
+        "Can you suggest a hotel in Miami?",
+        top_k_dossiers=1,
+        top_k_facts=2,
+        top_k_turns=2,
+        max_tokens=800,
+        always_include_dossiers=True,
+        reference_date="2022-12-01",
+    )
+    assert len(res.dossiers) == 1
+    assert "Sony-compatible" in res.context_text
+    assert "14 days / 2.0 weeks" in res.context_text
+    assert "before CURRENT_DATE" in res.context_text
