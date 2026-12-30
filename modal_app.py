@@ -1671,3 +1671,436 @@ def eval_v5_l40s(
     s2 = _save(lme_items, "question_type", m_in, m_out, write_stats["lme_in"], write_stats["lme_out"], m_h2_cnt, "LongMemEval-S (Dreamer-1-7B v2 + OpenDream v5, 32B-AWQ-marlin)", "final_longmemeval_dreamer1_v5_32b.json")
     vol.commit()
     return {"elapsed_sec": round(time.time() - t0, 1), "locomo": s1, "longmemeval": s2}
+
+
+@app.function(image=image, gpu=GPU_TYPE, volumes={"/vol": vol}, timeout=5400)
+def eval_v6_l40s(
+    writer_model: str = "/vol/checkpoints/dreamer1-7b-v2-merged",
+    reader_model: str = "Qwen/Qwen2.5-32B-Instruct-AWQ",
+    max_tokens: int = 2250,
+    skip_index: bool = False,
+) -> dict:
+    """OpenDream v6 L40S: Complete 1-line Dreamer-1-7B v2 chronological session index (ALL sessions!) + top v5 excerpts (<=2,250 tok) + 32B-AWQ-marlin."""
+    import gc
+    import hashlib
+    import re
+    import sys
+    import time
+
+    import numpy as np
+    import torch
+    from vllm import LLM, SamplingParams
+
+    sys.path.insert(0, "/app")
+    from opendream.cost import estimate_tokens
+    from opendream.gate import filter_turns
+    from opendream.retriever import _build_bm25_index, _score_bm25, _tokenize
+    from opendream.schema import SessionTurn
+    from opendream.store import OpenDreamStore
+    from opendream.temporal import anchor_relative_dates, format_relative_offset, parse_session_date
+    from scripts.eval_locomo import MEM0_ACCURACY_PROMPT, extract_final_answer, load_sessions, parse_judge_label
+    from scripts.eval_longmemeval import get_anscheck_prompt
+    from scripts.eval_opendream_v4_2hop import FINAL_LME_SYS, FINAL_LOCOMO_SYS, HOP1_LME_SYS, HOP1_LOCOMO_SYS
+
+    t0 = time.time()
+    locomo_store_dir = Path("/vol/stores_v2/locomo")
+    lme_v4_dir = Path("/vol/stores_v4/lme")
+    results_dir = Path("/vol/results")
+    ctx_v5_path = results_dir / "contexts_v5.json"
+    ctx_v6_path = results_dir / "contexts_v6.json"
+
+    locomo_data = json.load(open("/vol/data/locomo10.json", encoding="utf-8"))
+    lme_data = json.load(open("/vol/data/longmemeval_s_cleaned.json", encoding="utf-8"))
+    write_stats = {"locomo_in": 0, "locomo_out": 0, "lme_in": 0, "lme_out": 0}
+    for cand in (results_dir / "write_stats_v5.json", results_dir / "write_stats_v4.json", results_dir / "write_stats_v2.json"):
+        if cand.exists():
+            write_stats = json.loads(cand.read_text(encoding="utf-8"))
+            break
+
+    def _split_sections(ctx: str) -> dict[str, str]:
+        """Split a rendered OpenDream context into dossier / memories / excerpts sections."""
+        out = {"dossier": "", "memories": "", "excerpts": ""}
+        if not ctx:
+            return out
+        parts = re.split(r"\n\n(?=## )", ctx.strip())
+        for part in parts:
+            if part.startswith("## Relevant Memories"):
+                out["memories"] = part
+            elif part.startswith("## Exact Conversation Excerpts"):
+                out["excerpts"] = part
+            elif "(dossier)" in part.splitlines()[0]:
+                out["dossier"] = (out["dossier"] + "\n\n" + part).strip() if out["dossier"] else part
+        return out
+
+    def _trim_lines_to_budget(text: str, budget_tok: int) -> str:
+        if not text or budget_tok <= 20:
+            return ""
+        if estimate_tokens(text) <= budget_tok:
+            return text
+        lines = text.splitlines()
+        kept, used = [], 0
+        for ln in lines:
+            t = estimate_tokens(ln)
+            if used + t > budget_tok:
+                break
+            kept.append(ln)
+            used += t
+        return "\n".join(kept).rstrip()
+
+    # ---------- PHASE 1: Generate Complete 1-line Session Index with OUR OWN Dreamer-1-7B v2 ----------
+    if not (skip_index and ctx_v6_path.exists()):
+        print(f"=== PHASE 1 (v6): Complete 1-Line Chronological Session Index ({writer_model}) ===", flush=True)
+        ctx_v5 = json.loads(ctx_v5_path.read_text(encoding="utf-8"))
+
+        w_llm = LLM(model=writer_model, dtype="bfloat16", gpu_memory_utilization=0.88, max_model_len=8192, trust_remote_code=True)
+        w_tok = w_llm.get_tokenizer()
+
+        def _fmt(sp: str, up: str) -> str:
+            return w_tok.apply_chat_template([{"role": "system", "content": sp}, {"role": "user", "content": up}], tokenize=False, add_generation_prompt=True)
+
+        locomo_idx_sys = "Summarize every concrete event, entity, date, activity, preference, or photo from this conversation session in ONE dense line (max 30 words). Include exact names, dates, and items. No preamble."
+        lme_idx_sys = "Summarize every concrete user fact, event, number, item, preference, or update from this chat session in ONE dense line (max 24 words). Include exact names, numbers, and items. No preamble."
+
+        # 1a. LoCoMo (~250 sessions across 10 conversations)
+        l_prompts, l_meta = [], []
+        for c in locomo_data:
+            sid_conv = c.get("sample_id", "conv")
+            for sess_id, dt, turns, _ in load_sessions(c):
+                iso_obj = parse_session_date(dt)
+                iso = iso_obj.isoformat() if iso_obj else (dt or "")
+                kept, _, _ = filter_turns(turns)
+                if not kept:
+                    continue
+                lines = []
+                for t in kept:
+                    txt, _ = anchor_relative_dates(t.text, iso)
+                    line = f"{t.speaker}: {txt}"
+                    if t.caption:
+                        line += f" [shared photo: {t.caption}]"
+                    lines.append(line)
+                sess_txt = "\n".join(lines)[:4500]
+                p = _fmt(locomo_idx_sys, f"SESSION_DATE: {iso or 'unknown'}\nTRANSCRIPT:\n{sess_txt}")
+                p_ids = w_tok.encode(p)
+                if len(p_ids) > 7400:
+                    p = w_tok.decode(p_ids[:7400])
+                l_prompts.append(p)
+                l_meta.append((sid_conv, sess_id, iso))
+
+        print(f"[v6 index] Summarizing {len(l_prompts)} LoCoMo sessions with Dreamer-1-7B v2...", flush=True)
+        locomo_sess_index: dict[str, list[tuple[str, str, str]]] = {}
+        l_outs = w_llm.generate(l_prompts, SamplingParams(temperature=0.0, max_tokens=56), use_tqdm=False)
+        for (sid_conv, sess_id, iso), o in zip(l_meta, l_outs):
+            write_stats["locomo_in"] += len(o.prompt_token_ids)
+            write_stats["locomo_out"] += len(o.outputs[0].token_ids)
+            summary = " ".join(o.outputs[0].text.strip().splitlines()).strip()
+            locomo_sess_index.setdefault(sid_conv, []).append((sess_id, iso, summary))
+
+        # 1b. LongMemEval-S (deduplicated unique sessions across all 500 Qs)
+        unique_sessions, seen_ck, lme_sess_refs = [], set(), {}
+        for e in lme_data:
+            qid = e["question_id"]
+            sessions = e.get("haystack_sessions", [])
+            dates = e.get("haystack_dates", [""] * len(sessions))
+            ids = e.get("haystack_session_ids", [f"s{i}" for i in range(len(sessions))])
+            refs = []
+            for s_turns, s_date, s_id in zip(sessions, dates, ids):
+                iso_obj = parse_session_date(s_date)
+                iso = iso_obj.isoformat() if iso_obj else (s_date or "")
+                all_turns = [SessionTurn(speaker=t.get("role", "user"), text=t.get("content", "")) for t in s_turns]
+                kept, _, _ = filter_turns(all_turns)
+                if not kept:
+                    continue
+                lines = []
+                for ti, t in enumerate(kept):
+                    if t.speaker.lower() == "user":
+                        txt, _ = anchor_relative_dates(t.text, iso)
+                        lines.append(f"user: {txt}")
+                        if ti + 1 < len(kept) and kept[ti + 1].speaker.lower() == "assistant" and 0 < len(kept[ti + 1].text) <= 350:
+                            lines.append(f"assistant: {kept[ti+1].text}")
+                sess_txt = "\n".join(lines)[:3600]
+                if not sess_txt.strip():
+                    continue
+                ck = hashlib.sha256(f"{iso}||{sess_txt}".encode()).hexdigest()[:16]
+                if ck not in seen_ck:
+                    seen_ck.add(ck)
+                    unique_sessions.append((ck, iso, sess_txt))
+                refs.append((s_id, iso, ck))
+            refs.sort(key=lambda x: (x[1] or "9999", x[0]))
+            lme_sess_refs[qid] = refs
+
+        print(f"[v6 index] Summarizing {len(unique_sessions)} unique LongMemEval-S sessions with Dreamer-1-7B v2...", flush=True)
+        m_prompts = []
+        for _, iso, sess_txt in unique_sessions:
+            p = _fmt(lme_idx_sys, f"SESSION_DATE: {iso or 'unknown'}\nTRANSCRIPT:\n{sess_txt}")
+            p_ids = w_tok.encode(p)
+            if len(p_ids) > 7400:
+                p = w_tok.decode(p_ids[:7400])
+            m_prompts.append(p)
+        lme_summary_cache: dict[str, str] = {}
+        m_outs = w_llm.generate(m_prompts, SamplingParams(temperature=0.0, max_tokens=48), use_tqdm=False)
+        for (ck, _, _), o in zip(unique_sessions, m_outs):
+            write_stats["lme_in"] += len(o.prompt_token_ids)
+            write_stats["lme_out"] += len(o.outputs[0].token_ids)
+            lme_summary_cache[ck] = " ".join(o.outputs[0].text.strip().splitlines()).strip()
+
+        # 1c. Assemble contexts_v6.json (strictly <= max_tokens!)
+        locomo_v6 = []
+        for it in ctx_v5["locomo"]:
+            sid_conv = it["sample_id"]
+            idx_rows = sorted(locomo_sess_index.get(sid_conv, []), key=lambda x: (x[1] or "9999", x[0]))
+            idx_block = "## Complete Chronological Session Index\n" + "\n".join(f"- [{iso} | {s_id}] {sm}" for s_id, iso, sm in idx_rows)
+            idx_tok = estimate_tokens(idx_block)
+            rem = max(200, max_tokens - idx_tok)
+            secs = _split_sections(it.get("context", ""))
+            # Prioritize exact conversation excerpts after the session index, then dossier, then memories
+            parts = [idx_block]
+            used = idx_tok
+            if secs["excerpts"]:
+                exc_budget = int(rem * 0.65)
+                trimmed_exc = _trim_lines_to_budget(secs["excerpts"], exc_budget)
+                if trimmed_exc:
+                    parts.append(trimmed_exc)
+                    used += estimate_tokens(trimmed_exc)
+            if secs["dossier"] and used < max_tokens - 60:
+                trimmed_d = _trim_lines_to_budget(secs["dossier"], max_tokens - used)
+                if trimmed_d:
+                    parts.append(trimmed_d)
+                    used += estimate_tokens(trimmed_d)
+            if secs["memories"] and used < max_tokens - 60:
+                trimmed_m = _trim_lines_to_budget(secs["memories"], max_tokens - used)
+                if trimmed_m:
+                    parts.append(trimmed_m)
+            new_ctx = "\n\n".join(parts)
+            rec = dict(it)
+            rec["context"] = new_ctx
+            rec["retrieved_tokens"] = estimate_tokens(new_ctx)
+            locomo_v6.append(rec)
+
+        lme_v6 = []
+        for it in ctx_v5["lme"]:
+            qid = it["question_id"]
+            q_iso = it.get("question_date_iso") or it.get("question_date", "")
+            refs = lme_sess_refs.get(qid, [])
+            idx_lines = []
+            for s_id, iso, ck in refs:
+                sm = lme_summary_cache.get(ck, "")
+                if not sm:
+                    continue
+                off = format_relative_offset(iso, q_iso) if iso else ""
+                idx_lines.append(f"- [{iso}{off}] {sm}")
+            idx_block = "## Complete Chronological Session Index (All Sessions)\n" + "\n".join(idx_lines)
+            if estimate_tokens(idx_block) > int(max_tokens * 0.60):
+                idx_block = _trim_lines_to_budget(idx_block, int(max_tokens * 0.60))
+            used = estimate_tokens(idx_block)
+            secs = _split_sections(it.get("context", ""))
+            parts = [idx_block]
+            if secs["dossier"] and used < max_tokens - 100:
+                d_budget = min(260, max_tokens - used)
+                trimmed_d = _trim_lines_to_budget(secs["dossier"], d_budget)
+                if trimmed_d:
+                    parts.append(trimmed_d)
+                    used += estimate_tokens(trimmed_d)
+            if secs["excerpts"] and used < max_tokens - 60:
+                trimmed_exc = _trim_lines_to_budget(secs["excerpts"], max_tokens - used)
+                if trimmed_exc:
+                    parts.append(trimmed_exc)
+                    used += estimate_tokens(trimmed_exc)
+            if secs["memories"] and used < max_tokens - 60:
+                trimmed_m = _trim_lines_to_budget(secs["memories"], max_tokens - used)
+                if trimmed_m:
+                    parts.append(trimmed_m)
+            new_ctx = "\n\n".join(parts)
+            rec = dict(it)
+            rec["context"] = new_ctx
+            rec["retrieved_tokens"] = estimate_tokens(new_ctx)
+            lme_v6.append(rec)
+
+        ctx_v6_path.write_text(json.dumps({"locomo": locomo_v6, "lme": lme_v6}), encoding="utf-8")
+        (results_dir / "write_stats_v6.json").write_text(json.dumps(write_stats, indent=2), encoding="utf-8")
+        vol.commit()
+        avg_l = sum(x["retrieved_tokens"] for x in locomo_v6) / max(1, len(locomo_v6))
+        avg_m = sum(x["retrieved_tokens"] for x in lme_v6) / max(1, len(lme_v6))
+        print(f"[v6 index] Saved contexts_v6.json (locomo avg={avg_l:.0f} tok, lme avg={avg_m:.0f} tok, elapsed={time.time()-t0:.1f}s)", flush=True)
+
+        del w_llm
+        gc.collect()
+        torch.cuda.empty_cache()
+        try:
+            from vllm.distributed.parallel_state import destroy_model_parallel
+            destroy_model_parallel()
+        except Exception:
+            pass
+    else:
+        cached = json.loads(ctx_v6_path.read_text(encoding="utf-8"))
+        locomo_v6 = cached["locomo"]
+        lme_v6 = cached["lme"]
+        print("=== PHASE 1 (v6): SKIPPED (using cached contexts_v6.json) ===", flush=True)
+
+    # ---------- PHASE 2: 32B-AWQ-marlin Eval on contexts_v6.json ----------
+    print(f"=== PHASE 2 (v6): 2-Hop vLLM Reader/Judge ({reader_model}, awq_marlin) ===", flush=True)
+    r_llm = LLM(
+        model=reader_model,
+        dtype="float16",
+        quantization="awq_marlin" if "awq" in reader_model.lower() else None,
+        gpu_memory_utilization=0.90,
+        max_model_len=6144,
+        trust_remote_code=True,
+    )
+    r_tok = r_llm.get_tokenizer()
+
+    def _rf(sp, up):
+        msgs = ([{"role": "system", "content": sp}] if sp else []) + [{"role": "user", "content": up}]
+        return r_tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
+
+    def _bm25_extra(store: OpenDreamStore, sub_qs: list[str], existing_ctx: str, max_extra_tok: int = 800) -> str:
+        cands = []
+        for f in store.facts.values():
+            cands.append(f.render_compact())
+        for tr in store.turns:
+            txt = tr.get("text", "")
+            if txt and txt not in existing_ctx:
+                cands.append(f"[{tr.get('date','')}] {txt}")
+        if not cands:
+            return ""
+        docs = [_tokenize(c) for c in cands]
+        idf, avgdl = _build_bm25_index(docs)
+        scores = np.zeros(len(cands), dtype=np.float32)
+        for q in sub_qs:
+            scores = np.maximum(scores, _score_bm25(docs, idf, avgdl, _tokenize(q)))
+        extra, used = [], 0
+        for i in np.argsort(scores)[::-1][:16]:
+            if scores[i] <= 0:
+                break
+            line = cands[int(i)]
+            if line in existing_ctx:
+                continue
+            t = estimate_tokens(line)
+            if used + t <= max_extra_tok:
+                extra.append(line)
+                used += t
+        return "\n---\n".join(extra)
+
+    locomo_v5_note = '\n- For "Would X ...?" or open-domain inference questions, include both the clear stance and a 1-sentence reason inside the final line: Answer: <Likely yes/Likely no/answer>; <brief reason grounded in excerpts>.'
+    lme_v5_note = "\n- IMPORTANT: Trust the pre-computed (X days / Y weeks / Z months before CURRENT_DATE) annotations for all date math. If a fact, number, or location changed across dates, report ONLY the LATEST date's value as the current answer — never lead with the outdated value."
+
+    hop1_locomo_v6 = HOP1_LOCOMO_SYS + locomo_v5_note
+    final_locomo_v6 = FINAL_LOCOMO_SYS + locomo_v5_note
+    hop1_lme_v6 = HOP1_LME_SYS + lme_v5_note
+    final_lme_v6 = FINAL_LME_SYS + lme_v5_note
+
+    locomo_stores = {c.get("sample_id", "conv"): OpenDreamStore.load(locomo_store_dir / f"{c.get('sample_id', 'conv')}.json") for c in locomo_data}
+    lme_stores = {e["question_id"]: OpenDreamStore.load(lme_v4_dir / f"{e['question_id']}.json") for e in lme_data}
+
+    l_h1 = r_llm.generate(
+        [_rf(hop1_locomo_v6, f"EXCERPTS:\n{it['context'] or '(none)'}\n\nQUESTION: {it['question']}") for it in locomo_v6],
+        SamplingParams(temperature=0.0, max_tokens=220),
+        use_tqdm=False,
+    )
+    l_in = l_out = l_h2_cnt = 0
+    h2_jobs = []
+    for i, (it, o) in enumerate(zip(locomo_v6, l_h1)):
+        l_in += len(o.prompt_token_ids)
+        l_out += len(o.outputs[0].token_ids)
+        txt = o.outputs[0].text
+        if "NEED_MORE:" in txt.upper():
+            l_h2_cnt += 1
+            m = re.search(r"NEED_MORE:\s*(.+)", txt, re.I)
+            sqs = [s.strip() for s in (m.group(1) if m else "").split("|") if s.strip()][:3]
+            ext = _bm25_extra(locomo_stores[it["sample_id"]], sqs or [it["question"]], it["context"], 800)
+            merged_ctx = f"{it['context']}\n\n## Additional Retrieved Excerpts\n{ext}" if ext else it["context"]
+            it["context"] = merged_ctx
+            it["retrieved_tokens"] = estimate_tokens(merged_ctx)
+            h2_jobs.append((i, _rf(final_locomo_v6, f"EXCERPTS:\n{merged_ctx}\n\nQUESTION: {it['question']}")))
+        else:
+            it["prediction"] = extract_final_answer(txt)
+    if h2_jobs:
+        h2_outs = r_llm.generate([p for _, p in h2_jobs], SamplingParams(temperature=0.0, max_tokens=220), use_tqdm=False)
+        for (i, _), o in zip(h2_jobs, h2_outs):
+            l_in += len(o.prompt_token_ids)
+            l_out += len(o.outputs[0].token_ids)
+            locomo_v6[i]["prediction"] = extract_final_answer(o.outputs[0].text)
+    l_jdg = r_llm.generate(
+        [_rf(None, MEM0_ACCURACY_PROMPT.format(question=it["question"], gold_answer=it["gold"], generated_answer=it["prediction"])) for it in locomo_v6],
+        SamplingParams(temperature=0.0, max_tokens=120),
+        use_tqdm=False,
+    )
+    for it, o in zip(locomo_v6, l_jdg):
+        it["correct"] = parse_judge_label(o.outputs[0].text)
+        it["judge_raw"] = o.outputs[0].text
+
+    m_h1 = r_llm.generate(
+        [_rf(hop1_lme_v6, f"CURRENT_DATE: {it['question_date']}\nEXCERPTS:\n{it['context'] or '(none)'}\n\nQUESTION: {it['question']}") for it in lme_v6],
+        SamplingParams(temperature=0.0, max_tokens=320),
+        use_tqdm=False,
+    )
+    m_in = m_out = m_h2_cnt = 0
+    mh2_jobs = []
+    for i, (it, o) in enumerate(zip(lme_v6, m_h1)):
+        m_in += len(o.prompt_token_ids)
+        m_out += len(o.outputs[0].token_ids)
+        txt = o.outputs[0].text
+        if "NEED_MORE:" in txt.upper():
+            m_h2_cnt += 1
+            m = re.search(r"NEED_MORE:\s*(.+)", txt, re.I)
+            sqs = [s.strip() for s in (m.group(1) if m else "").split("|") if s.strip()][:3]
+            ext = _bm25_extra(lme_stores[it["question_id"]], sqs or [it["question"]], it["context"], 800)
+            merged_ctx = f"{it['context']}\n\n## Additional Retrieved Excerpts\n{ext}" if ext else it["context"]
+            it["context"] = merged_ctx
+            it["retrieved_tokens"] = estimate_tokens(merged_ctx)
+            mh2_jobs.append((i, _rf(final_lme_v6, f"CURRENT_DATE: {it['question_date']}\nEXCERPTS:\n{merged_ctx}\n\nQUESTION: {it['question']}")))
+        else:
+            it["prediction"] = txt.strip()
+    if mh2_jobs:
+        mh2_outs = r_llm.generate([p for _, p in mh2_jobs], SamplingParams(temperature=0.0, max_tokens=320), use_tqdm=False)
+        for (i, _), o in zip(mh2_jobs, mh2_outs):
+            m_in += len(o.prompt_token_ids)
+            m_out += len(o.outputs[0].token_ids)
+            lme_v6[i]["prediction"] = o.outputs[0].text.strip()
+    m_jdg = r_llm.generate(
+        [_rf(None, get_anscheck_prompt(it["question_type"], it["question"], it["gold"], it["prediction"], abstention="_abs" in it["question_id"])) for it in lme_v6],
+        SamplingParams(temperature=0.0, max_tokens=16),
+        use_tqdm=False,
+    )
+    for it, o in zip(lme_v6, m_jdg):
+        it["correct"] = 1 if "yes" in o.outputs[0].text.lower() else 0
+        it["judge_raw"] = o.outputs[0].text
+
+    def _save(items, key, ain, aout, win, wout, h2c, name, fname):
+        n = len(items)
+        ok = sum(x["correct"] for x in items)
+        by_cat = {}
+        for k in sorted(set(x[key] for x in items)):
+            sub = [x for x in items if x[key] == k]
+            by_cat[k] = {"correct": sum(x["correct"] for x in sub), "total": len(sub), "accuracy": round(sum(x["correct"] for x in sub) / len(sub), 4)}
+        w_cost = (win / 1e6) * 0.05 + (wout / 1e6) * 0.10
+        a_sonnet = (ain / 1e6) * 3.00 + (aout / 1e6) * 15.00
+        a_32b = (ain / 1e6) * 0.15 + (aout / 1e6) * 0.40
+        res = {
+            "benchmark": name,
+            "writer_model": writer_model,
+            "reader_model": reader_model,
+            "total_questions": n,
+            "total_correct": ok,
+            "overall_accuracy": round(ok / max(1, n), 4),
+            "hop2_rate": round(h2c / max(1, n), 4),
+            "by_category": by_cat,
+            "avg_retrieved_tokens_per_q": round(sum(x["retrieved_tokens"] for x in items) / max(1, n), 1),
+            "write_input_tokens": win,
+            "write_output_tokens": wout,
+            "answer_input_tokens": ain,
+            "answer_output_tokens": aout,
+            "cost_per_task_sonnet_usd": round((w_cost + a_sonnet) / max(1, n), 5),
+            "cost_per_task_32b_api_usd": round((w_cost + a_32b) / max(1, n), 5),
+            "cost_per_task_self_hosted_usd": 0.0,
+            "records": items,
+        }
+        (results_dir / fname).write_text(json.dumps(res, indent=2), encoding="utf-8")
+        print(f"\n=== {name} ===\nOverall: {ok}/{n} ({100*ok/max(1,n):.2f}%) | hop2={100*h2c/max(1,n):.1f}% | avg_ret={res['avg_retrieved_tokens_per_q']} | $/q(sonnet)=${res['cost_per_task_sonnet_usd']:.5f} | $/q(32b)=${res['cost_per_task_32b_api_usd']:.5f}", flush=True)
+        for k, v in by_cat.items():
+            print(f"  {k:28s}: {v['correct']}/{v['total']} ({100*v['accuracy']:.1f}%)", flush=True)
+        return {k: v for k, v in res.items() if k != "records"}
+
+    s1 = _save(locomo_v6, "category_name", l_in, l_out, write_stats["locomo_in"], write_stats["locomo_out"], l_h2_cnt, "LoCoMo (Dreamer-1-7B v2 + OpenDream v6 Session Index, 32B-AWQ-marlin)", "final_locomo_dreamer1_v6_32b.json")
+    s2 = _save(lme_v6, "question_type", m_in, m_out, write_stats["lme_in"], write_stats["lme_out"], m_h2_cnt, "LongMemEval-S (Dreamer-1-7B v2 + OpenDream v6 Session Index, 32B-AWQ-marlin)", "final_longmemeval_dreamer1_v6_32b.json")
+    vol.commit()
+    return {"elapsed_sec": round(time.time() - t0, 1), "locomo": s1, "longmemeval": s2}
