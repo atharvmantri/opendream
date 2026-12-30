@@ -10,15 +10,17 @@ Exact datasets & upstream judge prompts matching `supermemoryai/memorybench`:
 
 | Tier | Stack (1 Dreamer + Reader) | LongMemEval-S (500 Qs) | LoCoMo (1,540 Qs) | Reader `$/task` | Full Hosted `$/task` (LME-S / Real App) | Self-Hosted |
 |---|---|---:|---:|---:|---:|---:|
-| **Supermemory Learner-1 (ref)** | Closed `Learner-1` + `Sonnet 5.5` | `94.0%` | `93.0%` | `$0.02800` | `$0.02800` | No (closed) |
+| **Supermemory Learner-1 (ref)** | Closed `Learner-1` + `Sonnet 5.5` | `94.0%` | `93.0%` | `n/a*` | `n/a*` | No (closed) |
 | **Tier 0: `OpenDream-Local` v10** | `Dreamer-1-7B` + `Qwen3-32B-FP8` self-scanner | **`69.20%`** (346/500) | **`86.88%`** *(v4)* | `$0.00253` open API | `$0.00543` / `$0.00273` | **`$0.00000`** |
-| **Tier 1: `OpenDream-Lite` v10** | `Dreamer-1-7B` + `Muse Ember 1.1` + Ember Scanner | **`93.60%`** (468/500) | — | **`$0.00144`** (**19.4× cheaper**) | **`$0.00434`** / `$0.00164` | Hybrid |
-| **Tier 2: `OpenDream-Balanced` v10** | `Dreamer-1-7B` + Smart Router (`Ember 1.1` ↔ `Sonnet 5.6`) | **`97.00%`** (485/500) | — | **`$0.01750`** (**1.6× cheaper**) | **`$0.02040`** / `$0.01770` | Hybrid |
+| **Tier 1: `OpenDream-Lite` v10** | `Dreamer-1-7B` + `Muse Ember 1.1` + Ember Scanner | **`93.60%`** (468/500) | — | **`$0.00144`** *(18.5× cheaper than Pro)* | **`$0.00434`** / `$0.00164` | Hybrid |
+| **Tier 2: `OpenDream-Balanced` v10** | `Dreamer-1-7B` + Smart Router (`Ember 1.1` ↔ `Sonnet 5.6`) | **`97.00%`** (485/500) | — | **`$0.01750`** *(34% cheaper than Pro)* | **`$0.02040`** / `$0.01770` | Hybrid |
 | **Tier 3: `OpenDream-Pro` v10** | `Dreamer-1-7B` + `Sonnet 5.6` Hop-1 + `Opus 5.5` Hop-2 | **`97.80%`** (489/500) | **`94.42%`** *(v8, `$0.01164`)* | **`$0.02670`** | `$0.02960` / `$0.02690` | Hybrid |
 
+> *\*Supermemory published `$0.028/task` on their own 262-question internal benchmark (50 search results, `Sonnet 5.5` reader), not on LongMemEval-S or LoCoMo. Accuracy is compared apples-to-apples on the exact LongMemEval-S (500 Qs) and LoCoMo (1,540 Qs) benchmarks; OpenDream cost comparisons above are strictly within LongMemEval-S (e.g., Lite `$0.00144` is **18.5× cheaper** than Pro `$0.02670` and **11.3× cheaper** than `v8` Sonnet 5.6 `$0.01632`).*
+
 ### Apples-to-Apples Retrieval Baseline (`OpenDream v8`, NO full-history scanner)
-- **LoCoMo (1,540 Qs, `Dreamer-1-7B v2` + `Sonnet 5.6`):** **`94.42%`** (`1,454/1,540`) @ **`$0.01164/task` reader** / `$0.01184` full hosted (**`+1.42 pts`**, **2.4× cheaper** than Learner-1).
-- **LongMemEval-S (500 Qs, `Dreamer-1-7B v2` + `Sonnet 5.6`):** **`93.80%`** (`469/500`) @ **`$0.01632/task` reader** / `$0.01922` full hosted (**within 1 question** of Learner-1, **1.5–1.7× cheaper**).
+- **LoCoMo (1,540 Qs, `Dreamer-1-7B v2` + `Sonnet 5.6`):** **`94.42%`** (`1,454/1,540`) @ **`$0.01164/task` reader** / `$0.01184` full hosted (**`+1.42 pts`** above Learner-1 `93.0%`).
+- **LongMemEval-S (500 Qs, `Dreamer-1-7B v2` + `Sonnet 5.6`):** **`93.80%`** (`469/500`) @ **`$0.01632/task` reader** / `$0.01922` full hosted (**within 1 question** of Learner-1 `94.0%`).
 
 ## Why `OpenDream v10` Jumped `+4.0` to `+7.0` Points
 1. **88% of a 122k-token haystack is verbose assistant prose.** All user turns across all 45 LongMemEval-S sessions combined are only **`14,920` tokens median**.
