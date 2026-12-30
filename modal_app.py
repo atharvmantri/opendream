@@ -3573,3 +3573,37 @@ def run_v10_local_lme_parallel(n_shards: int = 4) -> dict:
     vol.commit()
     print(f"\n=== TIER 0 v10 READY (n={n}, hop2={100*h2c/max(1,n):.1f}%, reader_open=${res['cost_per_task_reader_open_api_usd']:.5f}, self_hosted=$0.00, elapsed={time.time()-t0:.1f}s) ===", flush=True)
     return {k: v for k, v in res.items() if k != "records"}
+
+
+@app.function(
+    image=image,
+    volumes={"/vol": vol},
+    secrets=[modal.Secret.from_name("huggingface-secret")],
+    timeout=1800,
+)
+def upload_to_hf(
+    checkpoint_name: str = "dreamer1-7b-v3-merged",
+    repo_id: str = "atharvmantri/dreamer-1-7b",
+    private: bool = True,
+) -> dict:
+    """CPU-only fast datacenter upload of a merged Dreamer-1-7B checkpoint to Hugging Face Hub."""
+    import os
+    from huggingface_hub import HfApi
+
+    ckpt_dir = Path("/vol/checkpoints") / checkpoint_name
+    if not ckpt_dir.exists():
+        raise FileNotFoundError(f"Checkpoint not found: {ckpt_dir}")
+    token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
+    if not token:
+        raise RuntimeError("Missing HF_TOKEN in Modal secret 'huggingface-secret'")
+    api = HfApi(token=token)
+    api.create_repo(repo_id=repo_id, repo_type="model", private=private, exist_ok=True)
+    api.upload_folder(
+        folder_path=str(ckpt_dir),
+        repo_id=repo_id,
+        repo_type="model",
+        commit_message=f"Upload {checkpoint_name}",
+    )
+    url = f"https://huggingface.co/{repo_id}"
+    print(f"Uploaded {ckpt_dir} -> {url} (private={private})", flush=True)
+    return {"repo_id": repo_id, "url": url, "private": private, "checkpoint": checkpoint_name}
