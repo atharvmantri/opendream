@@ -301,7 +301,8 @@ class HybridRetriever:
             if self.rerank_fn is not None and expanded:
                 texts = [self.store.facts[fid].render_compact() for fid in expanded]
                 r_scores = self.rerank_fn(question, texts)
-                expanded = [fid for fid, _ in sorted(zip(expanded, r_scores), key=lambda x: x[1], reverse=True)]
+                ranked = sorted(zip(expanded, r_scores), key=lambda x: x[1], reverse=True)
+                expanded = [fid for rank, (fid, sc) in enumerate(ranked) if rank < 3 or sc > -2.0]
 
         # 3. Score Anchored Dialogue Windows (Dense + BM25 + Cross-Encoder + Session Diversity!)
         selected_windows: list[dict] = []
@@ -363,6 +364,12 @@ class HybridRetriever:
             if used_tokens + t <= mem_budget:
                 blocks.append(rendered)
                 used_tokens += t
+                kept_dossiers.append(d)
+            elif always_include_dossiers:
+                target_tokens = min(320, max(80, mem_budget - used_tokens))
+                truncated = rendered[: target_tokens * 4].rstrip() + "..."
+                blocks.append(truncated)
+                used_tokens += estimate_tokens(truncated)
                 kept_dossiers.append(d)
 
         kept_facts: list[AtomicFact] = []

@@ -243,3 +243,59 @@ def test_always_include_dossiers_and_reference_date() -> None:
     assert "Sony-compatible" in res.context_text
     assert "14 days / 2.0 weeks" in res.context_text
     assert "before CURRENT_DATE" in res.context_text
+
+
+def test_rerank_noise_filter_drops_low_scores_after_top3() -> None:
+    store = OpenDreamStore("noise_test")
+    for i in range(6):
+        store.apply_ops(
+            [
+                DeltaOp(
+                    op=OpType.ADD,
+                    entity="user",
+                    predicate=f"item_{i}",
+                    fact=f"User mentioned topic alpha item {i}.",
+                    event_date=f"2023-05-0{i+1}",
+                )
+            ],
+            session_date=f"2023-05-0{i+1}",
+        )
+    # Top 3 stay even if score <= -2.0; rank >= 3 with score <= -2.0 are filtered out
+    score_map = {"item 0": 1.0, "item 1": 0.5, "item 2": -3.0, "item 3": -1.5, "item 4": -2.0, "item 5": -5.0}
+
+    def fake_rerank(q: str, docs: list[str]) -> list[float]:
+        out = []
+        for doc in docs:
+            sc = -4.0
+            for k, v in score_map.items():
+                if k in doc:
+                    sc = v
+                    break
+            out.append(sc)
+        return out
+
+    retr = HybridRetriever(store, rerank_fn=fake_rerank)
+    res = retr.retrieve("topic alpha", top_k_facts=10, top_k_turns=0, max_tokens=1200)
+    # Keep item 0 (1.0), item 1 (0.5), item 3 (-1.5), item 4 (-2.0 is rank 3 -> dropped), item 2 (-3.0 is rank 4 -> dropped)
+    assert len(res.facts) == 3
+    joined = "\n".join(f.fact for f in res.facts)
+    assert "item 0" in joined and "item 1" in joined and "item 3" in joined
+    assert "item 4" not in joined and "item 5" not in joined
+
+
+def test_oversized_dossier_truncated_when_always_include() -> None:
+    store = OpenDreamStore("big_dossier_test")
+    long_summary = "User prefers boutique hotels with rooftop pools. " * 120
+    store.set_dossier(EntityDossier(entity="user", summary=long_summary))
+    retr = HybridRetriever(store, window_size=1)
+    res = retr.retrieve(
+        "hotel recommendation",
+        top_k_dossiers=1,
+        top_k_facts=2,
+        top_k_turns=1,
+        max_tokens=900,
+        always_include_dossiers=True,
+    )
+    assert len(res.dossiers) == 1
+    assert "## user (dossier)" in res.context_text
+    assert res.context_text.endswith("...")
