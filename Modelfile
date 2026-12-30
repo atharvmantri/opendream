@@ -1,9 +1,8 @@
 # Ollama Modelfile for self-hosted Dreamer-1-7B ($0.00/task memory writer)
-# Export merged safetensors from Modal volume `opendream-vol` (/vol/checkpoints/dreamer1-7b-merged)
-# to Q4_K_M GGUF via llama.cpp, then run:
+# Downloads the 6-bit GGUF from Hugging Face:
 #   ollama create dreamer-1 -f Modelfile
 
-FROM ./dreamer-1-7b-q4_k_m.gguf
+FROM hf.co/atharvmantri/dreamer-1-7b-gguf:Q6_K
 
 PARAMETER temperature 0
 PARAMETER num_ctx 4096

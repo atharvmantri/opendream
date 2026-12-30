@@ -107,7 +107,13 @@ Most of the gain is on questions whose answer is spread over several chats, and 
 
 ## Use it with a model
 
-Point `LLMClient` at any OpenAI-compatible server and OpenDream will write the memories for you. The Dreamer-1-7B weights aren't public yet, so use a model you already run.
+OpenDream uses a model to write the memories. Dreamer-1-7B is the one we trained for this, and it runs on your own machine. With [llama.cpp](https://github.com/ggml-org/llama.cpp) installed, this downloads the 6-bit version (6.3 GB) and serves it:
+
+```bash
+llama-server -hf atharvmantri/dreamer-1-7b-gguf:Q6_K -c 8192 --port 8000
+```
+
+Then point `LLMClient` at it. Any other OpenAI-compatible server works too.
 
 ```python
 from opendream.dreamer import OpenDreamPipeline
@@ -117,7 +123,7 @@ from opendream.schema import SessionTurn
 from opendream.store import OpenDreamStore
 
 store = OpenDreamStore("alice")
-writer = LLMClient(base_url="http://localhost:8000/v1", model="your-model", api_key="your-key")
+writer = LLMClient(base_url="http://localhost:8000/v1", model="dreamer-1-7b", api_key="none")
 pipeline = OpenDreamPipeline(store, writer)
 
 pipeline.ingest_session(
@@ -128,6 +134,15 @@ pipeline.ingest_session(
 
 print(HybridRetriever(store).retrieve("How long did Celeste take?").context_text)
 ```
+
+| Weights | Size | Notes |
+|---|---:|---|
+| [Full precision](https://huggingface.co/atharvmantri/dreamer-1-7b) | 15.2 GB | Used for the benchmark scores |
+| [8-bit](https://huggingface.co/atharvmantri/dreamer-1-7b-gguf) | 8.1 GB | Closest to the original |
+| [6-bit](https://huggingface.co/atharvmantri/dreamer-1-7b-gguf) | 6.3 GB | Start here |
+| [4-bit](https://huggingface.co/atharvmantri/dreamer-1-7b-gguf) | 4.7 GB | Made up details in a quick test, so use it only if memory is tight |
+
+The smaller versions haven't been run on the benchmarks. For Ollama, run `ollama create dreamer-1 -f Modelfile`.
 
 By default, search uses keywords only. For embeddings and reranking, install `pip install -e ".[retrieval]"` and pass your own `embed_fn` and `rerank_fn` to `HybridRetriever`.
 
@@ -198,6 +213,7 @@ training/       synthetic chat generator and training code for Dreamer-1-7B
 scripts/        benchmark runner, grading and dashboard
 tests/          tests for the engine
 modal_app.py    training and benchmark jobs on Modal
+Modelfile       Ollama setup for Dreamer-1-7B
 BENCHMARKS.md   the full benchmark log, including what didn't work
 ```
 

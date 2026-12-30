@@ -3582,7 +3582,7 @@ def run_v10_local_lme_parallel(n_shards: int = 4) -> dict:
     timeout=1800,
 )
 def upload_to_hf(
-    checkpoint_name: str = "dreamer1-7b-v3-merged",
+    checkpoint_name: str = "dreamer1-7b-v2-merged",
     repo_id: str = "atharvmantri/dreamer-1-7b",
     private: bool = True,
 ) -> dict:
