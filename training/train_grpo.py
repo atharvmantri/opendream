@@ -43,8 +43,12 @@ def _tokset(s: str) -> set[str]:
     return set(re.findall(r"[a-z0-9]{2,}", s.lower()))
 
 
+def _numset(s: str) -> set[str]:
+    return set(re.findall(r"\$\d+(?:,\d{3})*(?:\.\d+)?|\b\d+(?:\.\d+)?\b", s))
+
+
 def score_rollout(completion: str, gold_ops: list[dict], source_text: str) -> float:
-    """Closed-loop verifiable reward combining op accuracy, date anchoring, restraint, and density."""
+    """Closed-loop verifiable reward combining op accuracy, date anchoring, numeric/pref fidelity, restraint, and density."""
     valid_json, pred_ops = _parse_ops_safe(completion)
     if not valid_json:
         return -1.0
@@ -69,24 +73,27 @@ def score_rollout(completion: str, gold_ops: list[dict], source_text: str) -> fl
     for g in gold_ops:
         g_fact = _tokset(str(g.get("fact", "")))
         g_op = str(g.get("op", "ADD")).upper()
+        g_kind = str(g.get("kind", "")).lower()
         g_date = str(g.get("event_date") or "")
         g_ent = str(g.get("entity") or "").lower().strip()
+        g_nums = _numset(str(g.get("fact", "")))
 
         best_score = 0.0
         best_j = -1
         for j, p in enumerate(pred_ops):
             if j in matched_pred:
                 continue
-            p_fact = _tokset(str(p.get("fact", "")))
+            p_fact_raw = str(p.get("fact", ""))
+            p_fact = _tokset(p_fact_raw)
             if not g_fact or not p_fact:
                 continue
             overlap = len(g_fact & p_fact) / len(g_fact)
             if overlap < 0.45:
                 continue
-            sc = 0.55 * min(1.0, overlap / 0.8)
+            sc = 0.50 * min(1.0, overlap / 0.8)
             # Operation match bonus (especially UPDATE/EXTEND/DERIVE!)
             if str(p.get("op", "")).upper() == g_op:
-                sc += 0.20
+                sc += 0.15
             # Entity match
             if str(p.get("entity", "")).lower().strip() == g_ent:
                 sc += 0.10
@@ -98,12 +105,24 @@ def score_rollout(completion: str, gold_ops: list[dict], source_text: str) -> fl
                     sc += 0.15
             else:
                 sc += 0.15
+            # Numeric/currency/count preservation bonus (+0.15)
+            if g_nums:
+                p_nums = _numset(p_fact_raw)
+                if g_nums <= p_nums:
+                    sc += 0.15
+                elif g_nums & p_nums:
+                    sc += 0.08
+            # Preference/profile/UPDATE bonus (+0.10)
+            p_kind = str(p.get("kind", "")).lower()
+            p_op = str(p.get("op", "")).upper()
+            if (g_kind in ("preference", "profile") and p_kind == g_kind) or (g_op == "UPDATE" and p_op == "UPDATE"):
+                sc += 0.10
             if sc > best_score:
                 best_score = sc
                 best_j = j
         if best_j >= 0:
             matched_pred.add(best_j)
-            credit_sum += best_score
+            credit_sum += min(1.25, best_score)
 
     recall_term = credit_sum / len(gold_ops)
 

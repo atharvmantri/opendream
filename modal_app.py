@@ -2170,3 +2170,661 @@ def judge_locomo_l40s(
     for k, v in by_cat.items():
         print(f"  {k:28s}: {v['correct']}/{v['total']} ({100*v['accuracy']:.1f}%)", flush=True)
     return {k: v for k, v in res.items() if k != "records"}
+
+
+@app.function(image=image, gpu=GPU_TYPE, volumes={"/vol": vol}, timeout=5400)
+def train_dreamer1_v3(
+    base_model: str = "/vol/checkpoints/dreamer1-7b-v2-merged",
+    teacher_model: str = TEACHER_MODEL,
+    n_worlds: int = 450,
+    sft_epochs: float = 1.0,
+    grpo_steps: int = 80,
+    num_generations: int = 4,
+    skip_data: bool = False,
+) -> dict:
+    """Train Dreamer-1-7B v3 on Modal L40S: 450 OpenDojo v3 worlds (numbers/counts/prefs/updates) -> warm-start BF16 LoRA SFT -> 80-step enhanced GRPO -> merge."""
+    import gc
+    import random
+    import sys
+    import time
+    from datetime import date, timedelta
+
+    import torch
+    from datasets import Dataset
+    from peft import LoraConfig, PeftModel, get_peft_model
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+    from trl import GRPOConfig, GRPOTrainer, SFTConfig, SFTTrainer
+    from vllm import LLM, SamplingParams
+
+    sys.path.insert(0, "/app")
+    from opendream.dreamer import EXTRACTOR_SYSTEM_PROMPT, _extract_json_obj
+    from opendream.temporal import anchor_relative_dates
+    from training.generate_opendojo import DOMAINS, TEACHER_EXTRACT_SYS, WORLD_GEN_SYS
+    from training.train_grpo import build_grpo_dataset, score_rollout
+
+    t0 = time.time()
+    data_dir = Path("/vol/data_v3")
+    data_dir.mkdir(parents=True, exist_ok=True)
+    v3_sft_path = data_dir / "opendojo_v3_sft.jsonl"
+    merged_sft_path = data_dir / "train_v3_sft.jsonl"
+    sft_dir = Path("/vol/checkpoints/dreamer1-v3-sft")
+    sft_adapter = sft_dir / "adapter"
+    grpo_dir = Path("/vol/checkpoints/dreamer1-v3-grpo")
+    grpo_adapter = grpo_dir / "adapter"
+    merged_dir = Path("/vol/checkpoints/dreamer1-7b-v3-merged")
+
+    # ---------- PHASE 1: Generate 450 rich OpenDojo v3 worlds ----------
+    if not (skip_data and v3_sft_path.exists() and merged_sft_path.exists()):
+        print(f"=== PHASE 1 (v3): Generating {n_worlds} OpenDojo v3 worlds with {teacher_model} (awq_marlin) ===", flush=True)
+        llm = LLM(
+            model=teacher_model,
+            dtype="float16",
+            quantization="awq_marlin" if "awq" in teacher_model.lower() else None,
+            gpu_memory_utilization=0.90,
+            max_model_len=4096,
+            trust_remote_code=True,
+        )
+        tok = llm.get_tokenizer()
+
+        def _fmt(sp: str, up: str) -> str:
+            return tok.apply_chat_template([{"role": "system", "content": sp}, {"role": "user", "content": up}], tokenize=False, add_generation_prompt=True)
+
+        v3_focus = [
+            "exact dollar amounts, expenses, budgets, and purchases across sessions",
+            "counting distinct trips, classes, hobbies, books, and items visited over months",
+            "user preferences, allergies, favorite gear/brands, and tool constraints",
+            "fact updates where a job, city, phone plan, or schedule changes in later sessions",
+            "dated events with relative phrases (last week, two weeks ago, yesterday) and exact numbers",
+        ]
+        w_prompts = [
+            _fmt(
+                WORLD_GEN_SYS,
+                f"World #{i}. Focus domain: {DOMAINS[i % len(DOMAINS)]}. Emphasize {v3_focus[i % len(v3_focus)]}. Invent completely unique realistic names, concrete numbers, dollar amounts, and dates.",
+            )
+            for i in range(n_worlds)
+        ]
+        w_outs = llm.generate(w_prompts, SamplingParams(temperature=0.88, max_tokens=1100), use_tqdm=False)
+        worlds = []
+        for i, o in enumerate(w_outs):
+            w = _extract_json_obj(o.outputs[0].text)
+            sess = w.get("sessions", [])
+            if isinstance(sess, list) and len(sess) >= 2:
+                worlds.append((i, sess[:4]))
+        print(f"[opendojo_v3] parsed {len(worlds)}/{n_worlds} valid worlds ({time.time()-t0:.1f}s)", flush=True)
+
+        rng = random.Random(2027)
+        states = [{"wi": wi, "sess": sess, "cur_dt": date(rng.randint(2022, 2025), rng.randint(1, 9), rng.randint(1, 20)), "mem": [], "next_id": 1} for wi, sess in worlds]
+        examples = []
+        for si in range(4):
+            bp, bm = [], []
+            for st in states:
+                if si >= len(st["sess"]):
+                    continue
+                s = st["sess"][si]
+                gap = int(s.get("gap_days") or rng.randint(5, 28))
+                if si > 0:
+                    st["cur_dt"] = st["cur_dt"] + timedelta(days=max(1, min(60, gap)))
+                iso = st["cur_dt"].isoformat()
+                turns = s.get("turns", [])
+                if not turns:
+                    continue
+                tx = []
+                for t in turns:
+                    txt, _ = anchor_relative_dates(str(t.get("text", "")), iso)
+                    tx.append(f"{t.get('speaker', 'User')}: {txt}")
+                ex_str = "\n".join(f"{m['id']} | [event:{m['event_date']}] {m['fact']}" for m in st["mem"][-12:]) if st["mem"] else "(none)"
+                usr = f"SESSION_DATE: {iso}\nEXISTING_MEMORIES:\n{ex_str}\n\nSESSION_TRANSCRIPT:\n" + "\n".join(tx)
+                if s.get("is_noop"):
+                    examples.append({"messages": [{"role": "system", "content": EXTRACTOR_SYSTEM_PROMPT}, {"role": "user", "content": usr}, {"role": "assistant", "content": '{"ops": []}'}]})
+                else:
+                    bp.append(_fmt(TEACHER_EXTRACT_SYS, usr))
+                    bm.append((st, usr, iso))
+            if bp:
+                outs = llm.generate(bp, SamplingParams(temperature=0.0, max_tokens=700), use_tqdm=False)
+                for (st, usr, iso), o in zip(bm, outs):
+                    parsed = _extract_json_obj(o.outputs[0].text)
+                    ops = parsed.get("ops", []) if isinstance(parsed.get("ops"), list) else []
+                    examples.append({"messages": [{"role": "system", "content": EXTRACTOR_SYSTEM_PROMPT}, {"role": "user", "content": usr}, {"role": "assistant", "content": json.dumps({"ops": ops}, ensure_ascii=False)}]})
+                    for op in ops:
+                        if isinstance(op, dict) and op.get("fact"):
+                            st["mem"].append({"id": f"m_{st['next_id']:05d}", "event_date": op.get("event_date") or iso, "fact": str(op["fact"])})
+                            st["next_id"] += 1
+            print(f"[opendojo_v3] session {si+1}/4 done | examples={len(examples)} elapsed={time.time()-t0:.1f}s", flush=True)
+
+        with open(v3_sft_path, "w", encoding="utf-8") as f:
+            for ex in examples:
+                f.write(json.dumps(ex) + "\n")
+
+        merged_n = 0
+        with open(merged_sft_path, "w", encoding="utf-8") as out_f:
+            for ex in examples:
+                out_f.write(json.dumps(ex) + "\n")
+                merged_n += 1
+            v2_p = Path("/vol/data_v2/opendojo_sft.jsonl")
+            if v2_p.exists():
+                for line in v2_p.read_text(encoding="utf-8").splitlines():
+                    if line.strip():
+                        out_f.write(line + "\n")
+                        merged_n += 1
+            synth_p = Path("/vol/synth_data/train_sft.jsonl")
+            if synth_p.exists():
+                for line in synth_p.read_text(encoding="utf-8").splitlines()[:800]:
+                    if line.strip():
+                        out_f.write(line + "\n")
+                        merged_n += 1
+        vol.commit()
+        print(f"[opendojo_v3] Saved {len(examples)} v3 ex + merged total={merged_n} ({time.time()-t0:.1f}s)", flush=True)
+        del llm
+        gc.collect()
+        torch.cuda.empty_cache()
+        try:
+            from vllm.distributed.parallel_state import destroy_model_parallel
+            destroy_model_parallel()
+        except Exception:
+            pass
+
+    # ---------- PHASE 2: Warm-start BF16 LoRA SFT from Dreamer-1-7B v2 ----------
+    t1 = time.time()
+    print(f"=== PHASE 2 (v3): Warm-start BF16 LoRA SFT from {base_model} ===", flush=True)
+    tokenizer = AutoTokenizer.from_pretrained(base_model, trust_remote_code=True)
+    if tokenizer.pad_token is None:
+        tokenizer.pad_token = tokenizer.eos_token
+
+    model = AutoModelForCausalLM.from_pretrained(base_model, dtype=torch.bfloat16, device_map="auto", trust_remote_code=True)
+    model.config.use_cache = False
+    lora_cfg = LoraConfig(
+        r=32, lora_alpha=64, lora_dropout=0.05, bias="none", task_type="CAUSAL_LM",
+        target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
+    )
+    model = get_peft_model(model, lora_cfg)
+    model.print_trainable_parameters()
+
+    def _load(path: str) -> Dataset:
+        texts = []
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                if line.strip():
+                    texts.append(tokenizer.apply_chat_template(json.loads(line)["messages"], tokenize=False, add_generation_prompt=False))
+        return Dataset.from_dict({"text": texts})
+
+    train_ds = _load(str(merged_sft_path))
+    val_ds = _load("/vol/synth_data/val_sft.jsonl")
+    print(f"SFT v3 train={len(train_ds)} val={len(val_ds)}", flush=True)
+
+    sft_cfg = SFTConfig(
+        output_dir=str(sft_dir),
+        num_train_epochs=sft_epochs,
+        per_device_train_batch_size=4,
+        per_device_eval_batch_size=4,
+        gradient_accumulation_steps=4,
+        learning_rate=1e-4,
+        lr_scheduler_type="cosine",
+        warmup_steps=15,
+        logging_steps=10,
+        eval_strategy="steps",
+        eval_steps=50,
+        save_strategy="steps",
+        save_steps=100,
+        save_total_limit=1,
+        gradient_checkpointing=True,
+        bf16=True,
+        max_length=1536,
+        dataset_text_field="text",
+        report_to="none",
+    )
+    tr = SFTTrainer(model=model, args=sft_cfg, train_dataset=train_ds, eval_dataset=val_ds, processing_class=tokenizer)
+    tr.train()
+    sft_adapter.mkdir(parents=True, exist_ok=True)
+    tr.model.save_pretrained(str(sft_adapter))
+    tokenizer.save_pretrained(str(sft_adapter))
+    vol.commit()
+    del tr, model
+    torch.cuda.empty_cache()
+    print(f"SFT v3 DONE ({time.time()-t1:.1f}s)", flush=True)
+
+    # ---------- PHASE 3: Enhanced 80-step Verifiable GRPO ----------
+    t2 = time.time()
+    print(f"=== PHASE 3 (v3): Enhanced GRPO (steps={grpo_steps}, G={num_generations}) ===", flush=True)
+    base = AutoModelForCausalLM.from_pretrained(base_model, dtype=torch.bfloat16, device_map="auto", trust_remote_code=True)
+    base.config.use_cache = False
+    model = PeftModel.from_pretrained(base, str(sft_adapter), is_trainable=True)
+    grpo_ds = build_grpo_dataset(str(v3_sft_path), tokenizer)
+    print(f"GRPO v3 prompts={len(grpo_ds)}", flush=True)
+    reward_log: list[float] = []
+
+    def reward_func(completions, gold_ops_json, source_text, **kwargs):
+        rs = []
+        for comp, gj, src in zip(completions, gold_ops_json, source_text):
+            txt = comp[0]["content"] if isinstance(comp, list) else str(comp)
+            rs.append(score_rollout(txt, json.loads(gj), src))
+        reward_log.append(sum(rs) / max(1, len(rs)))
+        return rs
+
+    grpo_cfg = GRPOConfig(
+        output_dir=str(grpo_dir),
+        max_steps=grpo_steps,
+        per_device_train_batch_size=1,
+        gradient_accumulation_steps=4,
+        num_generations=num_generations,
+        learning_rate=5e-6,
+        beta=0.04,
+        max_completion_length=420,
+        gradient_checkpointing=True,
+        logging_steps=5,
+        save_steps=40,
+        save_total_limit=1,
+        bf16=True,
+        report_to="none",
+        scale_rewards=False,
+    )
+    gtr = GRPOTrainer(model=model, reward_funcs=reward_func, args=grpo_cfg, train_dataset=grpo_ds, processing_class=tokenizer)
+    gtr.train()
+    grpo_adapter.mkdir(parents=True, exist_ok=True)
+    gtr.model.save_pretrained(str(grpo_adapter))
+    tokenizer.save_pretrained(str(grpo_adapter))
+
+    merged_dir.mkdir(parents=True, exist_ok=True)
+    merged = gtr.model.merge_and_unload()
+    merged.save_pretrained(str(merged_dir), safe_serialization=True)
+    tokenizer.save_pretrained(str(merged_dir))
+    stats = {
+        "total_sec": round(time.time() - t0, 1),
+        "sft_sec": round(t2 - t1, 1),
+        "grpo_sec": round(time.time() - t2, 1),
+        "reward_first_5": round(sum(reward_log[:5]) / max(1, len(reward_log[:5])), 4),
+        "reward_last_5": round(sum(reward_log[-5:]) / max(1, len(reward_log[-5:])), 4),
+        "merged_dir": str(merged_dir),
+    }
+    Path("/vol/checkpoints/train_v3_stats.json").write_text(json.dumps(stats, indent=2), encoding="utf-8")
+    vol.commit()
+    print("TRAIN_V3_DONE:", stats, flush=True)
+    return stats
+
+
+@app.function(image=image, gpu=GPU_TYPE, volumes={"/vol": vol}, timeout=5400)
+def eval_v9_lme_l40s(
+    writer_model: str = "/vol/checkpoints/dreamer1-7b-v3-merged",
+    reader_model: str = "Qwen/Qwen3-32B-FP8",
+    hop1_max_tokens: int = 1500,
+    skip_ingest: bool = False,
+) -> dict:
+    """OpenDream v9 LME-S on L40S: Dreamer-1-7B v3 ingest -> 1,500-tok Hop-1 + bge-large dense_pool for Hop-2 -> Qwen3-32B-FP8 open-source 2-Hop eval."""
+    import gc
+    import hashlib
+    import re
+    import sys
+    import time
+
+    import numpy as np
+    import torch
+    from sentence_transformers import CrossEncoder, SentenceTransformer
+    from vllm import LLM, SamplingParams
+
+    sys.path.insert(0, "/app")
+    from opendream.cost import estimate_tokens
+    from opendream.dreamer import DOSSIER_SYSTEM_PROMPT, EXTRACTOR_SYSTEM_PROMPT, _extract_json_obj, parse_delta_ops
+    from opendream.gate import filter_turns
+    from opendream.retriever import HybridRetriever, _build_bm25_index, _score_bm25, _tokenize
+    from opendream.schema import DeltaOp, EntityDossier, SessionTurn
+    from opendream.store import OpenDreamStore
+    from opendream.temporal import anchor_relative_dates, format_relative_offset, parse_session_date
+    from scripts.eval_longmemeval import get_anscheck_prompt
+    from scripts.eval_opendream_v4_2hop import FINAL_LME_SYS, HOP1_LME_SYS
+
+    t0 = time.time()
+    lme_v9_dir = Path("/vol/stores_v9/lme")
+    results_dir = Path("/vol/results")
+    lme_v9_dir.mkdir(parents=True, exist_ok=True)
+    results_dir.mkdir(parents=True, exist_ok=True)
+    lme_data = json.load(open("/vol/data/longmemeval_s_cleaned.json", encoding="utf-8"))
+    subq_path = results_dir / "subqueries_v4.json"
+    subqueries = json.loads(subq_path.read_text(encoding="utf-8")).get("lme", {}) if subq_path.exists() else {}
+    ctx_out_path = results_dir / "contexts_v9_lme.json"
+    write_stats = {"lme_in": 0, "lme_out": 0}
+
+    def _split_overlap(text: str, chunk_size: int, stride: int) -> list[str]:
+        if len(text) <= chunk_size:
+            return [text]
+        out, pos = [], 0
+        while pos < len(text):
+            out.append(text[pos : pos + chunk_size])
+            if pos + chunk_size >= len(text):
+                break
+            pos += stride
+        return out
+
+    def _chunk_turns(turns: list[SessionTurn], iso_date: str | None, max_chars: int = 3600):
+        lines = []
+        for t in turns:
+            text, _ = anchor_relative_dates(t.text, iso_date)
+            for s in range(0, max(1, len(text)), max_chars):
+                lines.append(f"{t.speaker}: {text[s:s+max_chars]}")
+        chunks, cur, cur_len = [], [], 0
+        for ln in lines:
+            if cur and cur_len + len(ln) > max_chars:
+                chunks.append("\n".join(cur))
+                cur, cur_len = [ln], len(ln)
+            else:
+                cur.append(ln)
+                cur_len += len(ln) + 1
+        if cur:
+            chunks.append("\n".join(cur))
+        return chunks
+
+    # ---------- PHASE 1: Re-ingest LME-S with OUR OWN Dreamer-1-7B v3 ----------
+    if not (skip_ingest and any(lme_v9_dir.glob("*.json"))):
+        print(f"=== PHASE 1 (v9): Ingest LME-S + 500 user dossiers with {writer_model} ===", flush=True)
+        w_llm = LLM(model=writer_model, dtype="bfloat16", gpu_memory_utilization=0.88, max_model_len=8192, trust_remote_code=True)
+        w_tok = w_llm.get_tokenizer()
+
+        def _fmt(sp: str, up: str) -> str:
+            return w_tok.apply_chat_template([{"role": "system", "content": sp}, {"role": "user", "content": up}], tokenize=False, add_generation_prompt=True)
+
+        unique_jobs, seen_ck, entry_meta = [], set(), []
+        for e in lme_data:
+            sessions = e.get("haystack_sessions", [])
+            dates = e.get("haystack_dates", [""] * len(sessions))
+            ids = e.get("haystack_session_ids", [f"s{i}" for i in range(len(sessions))])
+            per_e = []
+            for s_turns, s_date, s_id in zip(sessions, dates, ids):
+                iso_obj = parse_session_date(s_date)
+                iso = iso_obj.isoformat() if iso_obj else (s_date or "")
+                all_turns = [SessionTurn(speaker=t.get("role", "user"), text=t.get("content", "")) for t in s_turns]
+                kept, _, _ = filter_turns(all_turns)
+                if not kept:
+                    continue
+                new_turns = []
+                for ti, t in enumerate(kept):
+                    if t.speaker.lower() == "user":
+                        anchored, _ = anchor_relative_dates(t.text, iso)
+                        u_chunks = _split_overlap(anchored, 1200, 1000)
+                        short_reply = ""
+                        if ti + 1 < len(kept) and kept[ti + 1].speaker.lower() == "assistant" and 0 < len(kept[ti + 1].text) <= 450:
+                            short_reply = f"\nassistant: {kept[ti+1].text}"
+                        for ci, ch in enumerate(u_chunks):
+                            txt = f"user: {ch}" + (short_reply if ci == len(u_chunks) - 1 else "")
+                            new_turns.append({"session_id": s_id, "date": iso, "speaker": "user", "text": txt})
+                    else:
+                        a_chunks = _split_overlap(t.text, 900, 750) if len(t.text) > 1000 else [t.text]
+                        for ch in a_chunks:
+                            new_turns.append({"session_id": s_id, "date": iso, "speaker": "assistant", "text": f"assistant: {ch}"})
+                ext_turns = [SessionTurn(speaker=t.speaker, text=t.text[:1200]) for t in kept if t.speaker.lower() == "user" or len(t.text) <= 500]
+                chunks = _chunk_turns(ext_turns, iso, max_chars=3600)
+                keys = []
+                for ch in chunks:
+                    ck = hashlib.sha256(f"{iso}||{ch}".encode()).hexdigest()[:16]
+                    keys.append(ck)
+                    if ck not in seen_ck:
+                        seen_ck.add(ck)
+                        unique_jobs.append((ck, iso or "unknown", ch))
+                per_e.append((s_id, iso, new_turns, keys))
+            entry_meta.append((e, per_e))
+
+        print(f"[v9 ingest] {len(unique_jobs)} unique chunks -> {writer_model}", flush=True)
+        lp = []
+        for _, dt, ch in unique_jobs:
+            p = _fmt(EXTRACTOR_SYSTEM_PROMPT, f"SESSION_DATE: {dt}\nEXISTING_MEMORIES:\n(none)\n\nSESSION_TRANSCRIPT:\n{ch}")
+            p_ids = w_tok.encode(p)
+            if len(p_ids) > 7600:
+                p = w_tok.decode(p_ids[:7600])
+            lp.append(p)
+        louts = w_llm.generate(lp, SamplingParams(temperature=0.0, max_tokens=360), use_tqdm=False)
+        lme_cache = {}
+        for (ck, _, _), o in zip(unique_jobs, louts):
+            write_stats["lme_in"] += len(o.prompt_token_ids)
+            write_stats["lme_out"] += len(o.outputs[0].token_ids)
+            lme_cache[ck] = [op.model_dump() for op in parse_delta_ops(o.outputs[0].text)]
+
+        pref_kw = ("prefer", "favorite", "like", "love", "allerg", "budget", "camera", "use ", "$")
+        stores_mem = {}
+        dp, dm = [], []
+        for e, per_e in entry_meta:
+            qid = e["question_id"]
+            st = OpenDreamStore(namespace=qid)
+            for s_id, iso, new_turns, keys in per_e:
+                st.turns.extend(new_turns)
+                for ci, ck in enumerate(keys):
+                    ops = [DeltaOp(**d) for d in lme_cache.get(ck, [])]
+                    if ops:
+                        st.apply_ops(ops, source_id=f"{s_id}#c{ci}", session_date=iso, speakers=["user"])
+                st.sessions_ingested += 1
+            stores_mem[qid] = st
+
+            all_facts = sorted(st.facts.values(), key=lambda f: (f.event_date or f.session_date or "", f.id))
+            pref_facts = [
+                f for f in all_facts
+                if (getattr(f, "kind", None) and str(f.kind.value if hasattr(f.kind, "value") else f.kind).lower() in ("preference", "profile"))
+                or any(kw in f.fact.lower() for kw in pref_kw)
+            ]
+            seen_ids = {f.id for f in pref_facts}
+            recent = [f for f in reversed(all_facts) if f.id not in seen_ids][:45]
+            picked = sorted(pref_facts[-35:] + recent, key=lambda f: (f.event_date or f.session_date or "", f.id))[:65]
+            if picked:
+                p = _fmt(DOSSIER_SYSTEM_PROMPT, "ENTITY: user\nSynthesize a concise user profile with preferences, gear, budgets, constraints, and key recent changes.\nATOMIC_FACTS:\n" + "\n".join(f"- {f.render_compact()}" for f in picked))
+                p_ids = w_tok.encode(p)
+                if len(p_ids) > 7400:
+                    p = w_tok.decode(p_ids[:7400])
+                dp.append(p)
+                dm.append((qid, picked))
+
+        if dp:
+            douts = w_llm.generate(dp, SamplingParams(temperature=0.0, max_tokens=280), use_tqdm=False)
+            for (qid, facts), o in zip(dm, douts):
+                write_stats["lme_in"] += len(o.prompt_token_ids)
+                write_stats["lme_out"] += len(o.outputs[0].token_ids)
+                dj = _extract_json_obj(o.outputs[0].text)
+                if dj.get("summary"):
+                    stores_mem[qid].set_dossier(EntityDossier(
+                        entity="user",
+                        summary=str(dj.get("summary", "")).strip(),
+                        timeline=[str(x) for x in (dj.get("timeline") or [])][:10],
+                        preferences=[str(x) for x in (dj.get("preferences") or [])][:12],
+                        relationships=[str(x) for x in (dj.get("relationships") or [])][:6],
+                        updated_at=facts[-1].session_date if facts else None,
+                        fact_count=len(facts),
+                        dirty=False,
+                    ))
+
+        for qid, st in stores_mem.items():
+            st.save(lme_v9_dir / f"{qid}.json")
+        (results_dir / "write_stats_v9.json").write_text(json.dumps(write_stats, indent=2), encoding="utf-8")
+        vol.commit()
+        print(f"[v9 ingest] Saved 500 stores to /vol/stores_v9/lme ({time.time()-t0:.1f}s)", flush=True)
+        del w_llm, stores_mem
+        gc.collect()
+        torch.cuda.empty_cache()
+        try:
+            from vllm.distributed.parallel_state import destroy_model_parallel
+            destroy_model_parallel()
+        except Exception:
+            pass
+    else:
+        ws = results_dir / "write_stats_v9.json"
+        if ws.exists():
+            write_stats = json.loads(ws.read_text(encoding="utf-8"))
+
+    # ---------- PHASE 2: FP16 Retrieval (1,500-tok Hop-1 + dense_pool for Hop-2!) ----------
+    print(f"=== PHASE 2 (v9): FP16 bge-large + reranker (hop1={hop1_max_tokens} tok + dense_pool) ===", flush=True)
+    t_ret = time.time()
+    embedder = SentenceTransformer(EMBED_MODEL, device="cuda")
+    embedder.half()
+    reranker = CrossEncoder(RERANK_MODEL, device="cuda", max_length=384)
+    reranker.model.half()
+    cache: dict[str, list[float]] = {}
+
+    def embed_fn(texts: list[str]) -> list[list[float]]:
+        miss, seen = [], set()
+        for t in texts:
+            if t not in cache and t not in seen:
+                seen.add(t)
+                miss.append(t)
+        if miss:
+            vecs = embedder.encode(miss, batch_size=512, normalize_embeddings=True, show_progress_bar=False)
+            for t, v in zip(miss, vecs):
+                cache[t] = v.tolist()
+        return [cache[t] for t in texts]
+
+    def rerank_fn(q: str, docs: list[str]) -> list[float]:
+        return [float(s) for s in reranker.predict([(q, d) for d in docs], batch_size=256, show_progress_bar=False)]
+
+    multi_pat = re.compile(r"\b(how many|total|count|all|every|list|which .* first|before|after|earlier|later|between|compare|most recent|how long|weeks? ago|months? ago|days? ago)\b", re.I)
+    lme_items = []
+    for ei, e in enumerate(lme_data):
+        qid = e["question_id"]
+        raw_qd = e.get("question_date", "")
+        iso_qd_obj = parse_session_date(raw_qd)
+        iso_qd = iso_qd_obj.isoformat() if iso_qd_obj else raw_qd
+        st = OpenDreamStore.load(lme_v9_dir / f"{qid}.json")
+        retr = HybridRetriever(st, embed_fn=embed_fn, rerank_fn=rerank_fn, window_size=1)
+        retr.rebuild_index()
+        is_multi = bool(multi_pat.search(e["question"]))
+        extra_q = subqueries.get(qid, [])
+        mem = retr.retrieve(
+            e["question"],
+            top_k_facts=18 if is_multi else 14,
+            top_k_dossiers=1,
+            top_k_turns=16 if is_multi else 12,
+            max_tokens=hop1_max_tokens,
+            max_per_session=1 if is_multi else 2,
+            extra_queries=extra_q,
+            always_include_dossiers=True,
+            reference_date=iso_qd,
+        )
+        # Build dense_pool (top-35 bge-large + reranker turns across distinct sessions for Hop 2!)
+        pool_str = ""
+        if retr._win_embeddings is not None and len(retr._windows) > 0:
+            q_embs = retr._embed_matrix([e["question"]] + [x for x in extra_q if x])
+            if q_embs is not None:
+                wd = (retr._win_embeddings @ q_embs.T).max(axis=1)
+                cand_idx = [int(i) for i in np.argsort(wd)[::-1][:60]]
+                cand_docs = [f"[{retr._windows[i]['date']}] {retr._windows[i]['text']}" if retr._windows[i]["date"] else retr._windows[i]["text"] for i in cand_idx]
+                rs = rerank_fn(e["question"], cand_docs)
+                cand_idx = [i for i, _ in sorted(zip(cand_idx, rs), key=lambda x: x[1], reverse=True)]
+                picked_w, sess_c, used_p = [], {}, 0
+                for i in cand_idx:
+                    w = retr._windows[i]
+                    sid = w["session_id"]
+                    if sess_c.get(sid, 0) >= (1 if is_multi else 2):
+                        continue
+                    t_est = estimate_tokens(w["text"]) + 16
+                    if used_p + t_est > 3400:
+                        continue
+                    sess_c[sid] = sess_c.get(sid, 0) + 1
+                    picked_w.append(w)
+                    used_p += t_est
+                    if len(picked_w) >= 35:
+                        break
+                picked_w.sort(key=lambda w: (w.get("date") or "9999", w.get("session_id") or ""))
+                pool_blocks = []
+                for w in picked_w:
+                    dt = w.get("date") or ""
+                    off = format_relative_offset(dt, iso_qd) if (iso_qd and dt) else ""
+                    pool_blocks.append(f"[{dt}{off} | {w.get('session_id','')}]\n{w['text']}")
+                pool_str = "\n---\n".join(pool_blocks)
+
+        lme_items.append({
+            "question_id": qid,
+            "question_type": e["question_type"],
+            "question_date": raw_qd,
+            "question_date_iso": iso_qd,
+            "question": e["question"],
+            "gold": str(e["answer"]),
+            "context": mem.context_text,
+            "dense_pool": pool_str,
+            "retrieved_tokens": mem.estimated_tokens,
+        })
+        if (ei + 1) % 100 == 0 or (ei + 1) == len(lme_data):
+            print(f"  [v9 ret lme] {ei+1}/{len(lme_data)} cache={len(cache)} elapsed={time.time()-t_ret:.1f}s", flush=True)
+
+    ctx_out_path.write_text(json.dumps({"lme": lme_items}), encoding="utf-8")
+    vol.commit()
+    print(f"[v9 ret] Committed contexts_v9_lme.json (avg_hop1={sum(x['retrieved_tokens'] for x in lme_items)/len(lme_items):.0f} tok)", flush=True)
+    del embedder, reranker
+    gc.collect()
+    torch.cuda.empty_cache()
+
+    # ---------- PHASE 3: 100% Open-Source Qwen3-32B-FP8 2-Hop Eval ----------
+    print(f"=== PHASE 3 (v9): Open-Source 2-Hop Eval ({reader_model}) ===", flush=True)
+    active_reader = reader_model
+    try:
+        r_llm = LLM(model=reader_model, gpu_memory_utilization=0.92, max_model_len=6144, trust_remote_code=True)
+    except Exception as e:
+        print(f"[v9] {reader_model} failed ({e}), falling back to Qwen/Qwen2.5-32B-Instruct-AWQ (awq_marlin)", flush=True)
+        active_reader = "Qwen/Qwen2.5-32B-Instruct-AWQ"
+        r_llm = LLM(model=active_reader, dtype="float16", quantization="awq_marlin", gpu_memory_utilization=0.90, max_model_len=6144, trust_remote_code=True)
+    r_tok = r_llm.get_tokenizer()
+
+    def _rf(sp, up):
+        msgs = ([{"role": "system", "content": sp}] if sp else []) + [{"role": "user", "content": up}]
+        try:
+            return r_tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True, enable_thinking=False)
+        except TypeError:
+            return r_tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
+
+    def _strip_think(txt: str) -> str:
+        return re.sub(r"<think>.*?</think>", "", txt, flags=re.S).strip()
+
+    lme_rules = "\n- IMPORTANT: Trust the pre-computed (X days / Y weeks / Z months before CURRENT_DATE) annotations for all date math. If a fact, number, or location changed across dates, report ONLY the LATEST date's value."
+    hop1_sys = HOP1_LME_SYS + lme_rules + '\n- For ANY counting/total/order/preference/update question where another session might exist, output ONLY: `NEED_MORE: <keywords>`.'
+    final_sys = FINAL_LME_SYS + lme_rules
+
+    m_h1 = r_llm.generate([_rf(hop1_sys, f"CURRENT_DATE: {it['question_date']}\nEXCERPTS:\n{it['context'] or '(none)'}\n\nQUESTION: {it['question']}") for it in lme_items], SamplingParams(temperature=0.0, max_tokens=320), use_tqdm=False)
+    m_in = m_out = m_h2_cnt = 0
+    mh2_jobs = []
+    for i, (it, o) in enumerate(zip(lme_items, m_h1)):
+        m_in += len(o.prompt_token_ids)
+        m_out += len(o.outputs[0].token_ids)
+        txt = _strip_think(o.outputs[0].text)
+        if "NEED_MORE:" in txt.upper():
+            m_h2_cnt += 1
+            merged_ctx = f"{it['context']}\n\n## Additional Retrieved Excerpts (Dense Hop 2)\n{it['dense_pool']}" if it.get("dense_pool") else it["context"]
+            it["context_used"] = merged_ctx
+            mh2_jobs.append((i, _rf(final_sys, f"CURRENT_DATE: {it['question_date']}\nEXCERPTS:\n{merged_ctx}\n\nQUESTION: {it['question']}")))
+        else:
+            it["prediction"] = txt
+    if mh2_jobs:
+        mh2_outs = r_llm.generate([p for _, p in mh2_jobs], SamplingParams(temperature=0.0, max_tokens=380), use_tqdm=False)
+        for (i, _), o in zip(mh2_jobs, mh2_outs):
+            m_in += len(o.prompt_token_ids)
+            m_out += len(o.outputs[0].token_ids)
+            lme_items[i]["prediction"] = _strip_think(o.outputs[0].text)
+
+    m_jdg = r_llm.generate([_rf(None, get_anscheck_prompt(it["question_type"], it["question"], it["gold"], it["prediction"], abstention="_abs" in it["question_id"])) for it in lme_items], SamplingParams(temperature=0.0, max_tokens=16), use_tqdm=False)
+    for it, o in zip(lme_items, m_jdg):
+        jt = _strip_think(o.outputs[0].text).lower()
+        it["correct"] = 1 if "yes" in jt else 0
+        it["judge_raw"] = jt
+        it.pop("dense_pool", None)
+        it.pop("context_used", None)
+
+    n = len(lme_items)
+    ok = sum(x["correct"] for x in lme_items)
+    by_cat = {}
+    for k in sorted(set(x["question_type"] for x in lme_items)):
+        sub = [x for x in lme_items if x["question_type"] == k]
+        by_cat[k] = {"correct": sum(x["correct"] for x in sub), "total": len(sub), "accuracy": round(sum(x["correct"] for x in sub) / len(sub), 4)}
+    w_cost = (write_stats["lme_in"] / 1e6) * 0.05 + (write_stats["lme_out"] / 1e6) * 0.10
+    a_open = (m_in / 1e6) * 0.15 + (m_out / 1e6) * 0.40
+    res = {
+        "benchmark": f"LongMemEval-S (Dreamer-1-7B v3 + OpenDream v9, {active_reader})",
+        "writer_model": writer_model,
+        "reader_model": active_reader,
+        "total_questions": n,
+        "total_correct": ok,
+        "overall_accuracy": round(ok / max(1, n), 4),
+        "hop2_rate": round(m_h2_cnt / max(1, n), 4),
+        "by_category": by_cat,
+        "cost_per_task_open_api_usd": round((w_cost + a_open) / max(1, n), 5),
+        "cost_per_task_self_hosted_usd": 0.0,
+        "write_input_tokens": write_stats["lme_in"],
+        "write_output_tokens": write_stats["lme_out"],
+        "answer_input_tokens": m_in,
+        "answer_output_tokens": m_out,
+        "records": lme_items,
+    }
+    (results_dir / "final_longmemeval_dreamer1_v3_qwen3_32b.json").write_text(json.dumps(res, indent=2), encoding="utf-8")
+    vol.commit()
+    print(f"\n=== V9 OPEN-SOURCE LME-S ({active_reader}) ===\nOverall: {ok}/{n} ({100*ok/max(1,n):.2f}%) | hop2={100*m_h2_cnt/max(1,n):.1f}% | $/q(open)=${res['cost_per_task_open_api_usd']:.5f} | $/q(self-hosted)=$0.00000", flush=True)
+    for k, v in by_cat.items():
+        print(f"  {k:28s}: {v['correct']}/{v['total']} ({100*v['accuracy']:.1f}%)", flush=True)
+    return {k: v for k, v in res.items() if k != "records"}
