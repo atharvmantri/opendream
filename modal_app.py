@@ -3189,13 +3189,13 @@ def eval_v9_lme_shard(
 
 
 @app.function(image=image, volumes={"/vol": vol}, timeout=3600)
-def run_v9_lme_parallel(n_shards: int = 4) -> dict:
+def run_v9_lme_parallel(n_shards: int = 4, writer_model: str = "/vol/checkpoints/dreamer1-7b-v3-merged") -> dict:
     """Fan out OpenDream v9 LME-S across 4 parallel L40S GPUs (~11 min total!) and merge results."""
     import time
 
     t0 = time.time()
-    print(f"=== Launching {n_shards} parallel L40S shards for OpenDream v9 LME-S ===", flush=True)
-    shard_summaries = list(eval_v9_lme_shard.map(range(n_shards)))
+    print(f"=== Launching {n_shards} parallel L40S shards for OpenDream v9 LME-S (writer={writer_model}) ===", flush=True)
+    shard_summaries = list(eval_v9_lme_shard.starmap([(i, n_shards, writer_model) for i in range(n_shards)]))
     vol.reload()
 
     results_dir = Path("/vol/results")
