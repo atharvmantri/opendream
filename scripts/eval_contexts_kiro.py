@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import json
+import random
 import re
 import subprocess
 import sys
@@ -36,7 +37,7 @@ ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[a-zA-Z]")
 
 def _call_kiro(model: str, prompt: str, timeout: int = 180) -> str:
     last_err: Exception | None = None
-    for attempt in range(3):
+    for attempt in range(5):
         try:
             proc = subprocess.run(
                 ["kiro-cli", "chat", "--no-interactive", "--trust-tools=", "--model", model],
@@ -51,10 +52,13 @@ def _call_kiro(model: str, prompt: str, timeout: int = 180) -> str:
                 return cleaned
             err_msg = ANSI_RE.sub("", (proc.stderr or proc.stdout or "")).strip()
             last_err = RuntimeError(f"kiro-cli exit={proc.returncode}: {err_msg[:240]}")
+            if "throttled" in err_msg.lower() or "rate" in err_msg.lower():
+                time.sleep(min(30.0, (2.0 ** (attempt + 1)) + random.uniform(0.5, 2.0)))
+                continue
         except Exception as e:
             last_err = e
-        time.sleep(2.0 ** (attempt + 1))
-    raise RuntimeError(f"kiro-cli failed after 3 attempts: {last_err}")
+        time.sleep(min(20.0, (2.0 ** attempt) + random.uniform(0.2, 1.0)))
+    raise RuntimeError(f"kiro-cli failed after 5 attempts: {last_err}")
 
 
 def main() -> None:
@@ -67,6 +71,7 @@ def main() -> None:
     ap.add_argument("--workers", type=int, default=6)
     ap.add_argument("--limit", type=int, default=0, help="0 = all")
     ap.add_argument("--resume", action="store_true", help="Resume from <out>.jsonl checkpoint")
+    ap.add_argument("--skip-judge", action="store_true", help="Only generate answers; skip judge calls (2x faster, half API calls)")
     ap.add_argument("--write-cost-usd", type=float, default=0.0)
     args = ap.parse_args()
 
@@ -98,7 +103,7 @@ def main() -> None:
                 if (
                     "idx" in obj
                     and not str(obj.get("prediction", "")).startswith("ERROR:")
-                    and not str(obj.get("judge_raw", "")).startswith("JUDGE_ERROR:")
+                    and (args.skip_judge or not str(obj.get("judge_raw", "")).startswith("JUDGE_ERROR:"))
                 ):
                     done_by_idx[int(obj["idx"])] = obj
             except Exception:
@@ -129,26 +134,30 @@ def main() -> None:
             a_in = estimate_tokens(prompt)
             a_out = 0
 
-        try:
-            if args.bench == "locomo":
-                j_prompt = (
-                    MEM0_ACCURACY_PROMPT.format(question=q, gold_answer=gold, generated_answer=pred)
-                    + "\n\nDo NOT use any tools. Output JSON only."
-                )
-                j_raw = _call_kiro(args.judge_model, j_prompt)
-                correct = parse_judge_label(j_raw)
-            else:
-                qtype = it.get("question_type", "single-session-user")
-                qid = it.get("question_id", "")
-                j_prompt = (
-                    get_anscheck_prompt(qtype, q, gold, pred, abstention="_abs" in qid)
-                    + "\n\nDo NOT use any tools. Reply with only yes or no."
-                )
-                j_raw = _call_kiro(args.judge_model, j_prompt)
-                correct = 1 if "yes" in j_raw.lower() else 0
-        except Exception as e:
-            correct = 0
-            j_raw = f"JUDGE_ERROR: {e}"
+        if args.skip_judge:
+            correct = -1
+            j_raw = "SKIPPED"
+        else:
+            try:
+                if args.bench == "locomo":
+                    j_prompt = (
+                        MEM0_ACCURACY_PROMPT.format(question=q, gold_answer=gold, generated_answer=pred)
+                        + "\n\nDo NOT use any tools. Output JSON only."
+                    )
+                    j_raw = _call_kiro(args.judge_model, j_prompt)
+                    correct = parse_judge_label(j_raw)
+                else:
+                    qtype = it.get("question_type", "single-session-user")
+                    qid = it.get("question_id", "")
+                    j_prompt = (
+                        get_anscheck_prompt(qtype, q, gold, pred, abstention="_abs" in qid)
+                        + "\n\nDo NOT use any tools. Reply with only yes or no."
+                    )
+                    j_raw = _call_kiro(args.judge_model, j_prompt)
+                    correct = 1 if "yes" in j_raw.lower() else 0
+            except Exception as e:
+                correct = 0
+                j_raw = f"JUDGE_ERROR: {e}"
 
         out = dict(it)
         out["idx"] = idx
@@ -172,8 +181,12 @@ def main() -> None:
             out_recs.append(fut.result())
             cnt = len(out_recs)
             if cnt % 25 == 0 or cnt == len(recs):
-                ok = sum(r["correct"] for r in out_recs)
-                print(f"[{args.bench}] {cnt}/{len(recs)} running={100*ok/cnt:.2f}% ({ok}/{cnt}) elapsed={time.time()-t0:.0f}s", flush=True)
+                if args.skip_judge:
+                    err_cnt = sum(1 for r in out_recs if str(r.get("prediction", "")).startswith("ERROR:"))
+                    print(f"[{args.bench}] {cnt}/{len(recs)} answered (errors={err_cnt}) elapsed={time.time()-t0:.0f}s", flush=True)
+                else:
+                    ok = sum(r["correct"] for r in out_recs)
+                    print(f"[{args.bench}] {cnt}/{len(recs)} running={100*ok/cnt:.2f}% ({ok}/{cnt}) elapsed={time.time()-t0:.0f}s", flush=True)
     out_recs.sort(key=lambda r: r.get("idx", 0))
 
     n = len(out_recs)

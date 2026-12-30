@@ -2104,3 +2104,69 @@ def eval_v6_l40s(
     s2 = _save(lme_v6, "question_type", m_in, m_out, write_stats["lme_in"], write_stats["lme_out"], m_h2_cnt, "LongMemEval-S (Dreamer-1-7B v2 + OpenDream v6 Session Index, 32B-AWQ-marlin)", "final_longmemeval_dreamer1_v6_32b.json")
     vol.commit()
     return {"elapsed_sec": round(time.time() - t0, 1), "locomo": s1, "longmemeval": s2}
+
+
+@app.function(image=image, gpu=GPU_TYPE, volumes={"/vol": vol}, timeout=900)
+def judge_locomo_l40s(
+    in_path: str = "/vol/results/final_locomo_dreamer1_v4_sonnet56.json",
+    out_path: str = "/vol/results/final_locomo_dreamer1_v4_sonnet56_judged.json",
+    judge_model: str = "Qwen/Qwen2.5-32B-Instruct-AWQ",
+) -> dict:
+    """Batch-judge all 1,540 LoCoMo predictions on L40S using verbatim Mem0 ACCURACY_PROMPT + awq_marlin."""
+    import sys
+    import time
+    from vllm import LLM, SamplingParams
+
+    sys.path.insert(0, "/app")
+    from scripts.eval_locomo import MEM0_ACCURACY_PROMPT, parse_judge_label
+
+    t0 = time.time()
+    data = json.loads(Path(in_path).read_text(encoding="utf-8"))
+    items = data.get("records", data) if isinstance(data, dict) else data
+    print(f"[judge_locomo_l40s] Loaded {len(items)} records from {in_path}", flush=True)
+
+    llm = LLM(
+        model=judge_model,
+        dtype="float16",
+        quantization="awq_marlin" if "awq" in judge_model.lower() else None,
+        gpu_memory_utilization=0.90,
+        max_model_len=2048,
+        trust_remote_code=True,
+    )
+    tok = llm.get_tokenizer()
+    prompts = [
+        tok.apply_chat_template(
+            [{"role": "user", "content": MEM0_ACCURACY_PROMPT.format(question=it["question"], gold_answer=it["gold"], generated_answer=it["prediction"])}],
+            tokenize=False,
+            add_generation_prompt=True,
+        )
+        for it in items
+    ]
+    outs = llm.generate(prompts, SamplingParams(temperature=0.0, max_tokens=120), use_tqdm=False)
+    for it, o in zip(items, outs):
+        it["correct"] = parse_judge_label(o.outputs[0].text)
+        it["judge_raw"] = o.outputs[0].text
+
+    n = len(items)
+    ok = sum(x["correct"] for x in items)
+    by_cat = {}
+    for k in sorted(set(x.get("category_name", "unknown") for x in items)):
+        sub = [x for x in items if x.get("category_name", "unknown") == k]
+        by_cat[k] = {"correct": sum(x["correct"] for x in sub), "total": len(sub), "accuracy": round(sum(x["correct"] for x in sub) / len(sub), 4)}
+
+    res = dict(data) if isinstance(data, dict) else {}
+    res.update({
+        "judge_model": judge_model,
+        "total_questions": n,
+        "total_correct": ok,
+        "overall_accuracy": round(ok / max(1, n), 4),
+        "by_category": by_cat,
+        "judge_elapsed_sec": round(time.time() - t0, 1),
+        "records": items,
+    })
+    Path(out_path).write_text(json.dumps(res, indent=2), encoding="utf-8")
+    vol.commit()
+    print(f"\n=== LoCoMo JUDGED ({judge_model}) ===\nOverall: {ok}/{n} ({100*ok/max(1,n):.2f}%) | elapsed={time.time()-t0:.1f}s", flush=True)
+    for k, v in by_cat.items():
+        print(f"  {k:28s}: {v['correct']}/{v['total']} ({100*v['accuracy']:.1f}%)", flush=True)
+    return {k: v for k, v in res.items() if k != "records"}
