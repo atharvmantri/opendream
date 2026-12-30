@@ -3359,3 +3359,217 @@ def eval_v9_qwen3_from_shards(
     for k, v in by_cat.items():
         print(f"  {k:28s}: {v['correct']}/{v['total']} ({100*v['accuracy']:.1f}%)", flush=True)
     return {k: v for k, v in res.items() if k != "records"}
+
+
+@app.function(
+    image=image,
+    gpu="L40S",
+    volumes={"/vol": vol},
+    timeout=3600,
+)
+def eval_v10_local_lme_shard(
+    shard_idx: int,
+    n_shards: int = 4,
+    reader_model: str = "Qwen/Qwen3-32B-FP8",
+) -> dict:
+    """100% Open-Source Tier 0 v10 shard: Qwen3-32B-FP8 over contexts_v4.json + self-scanning full user history."""
+    import re
+    import sys
+    import time
+
+    from vllm import LLM, SamplingParams
+
+    sys.path.insert(0, "/app")
+    from opendream.temporal import parse_session_date
+    from scripts.eval_2hop_kiro import (
+        COUNT_ORDER_RE,
+        _build_user_history_text,
+        _index_raw_turns_lme,
+        _retrieve_hop2_extra,
+    )
+    from scripts.eval_opendream_v4_2hop import FINAL_LME_SYS, HOP1_LME_SYS
+
+    t0 = time.time()
+    results_dir = Path("/vol/results")
+    ctx_data = json.loads((results_dir / "contexts_v4.json").read_text(encoding="utf-8"))
+    all_items = ctx_data["lme"]
+    per = (len(all_items) + n_shards - 1) // n_shards
+    start, end = shard_idx * per, min(len(all_items), (shard_idx + 1) * per)
+    items = all_items[start:end]
+    raw_idx = _index_raw_turns_lme("/vol/data/longmemeval_s_cleaned.json")
+    print(f"[v10 local shard {shard_idx}/{n_shards}] Qs [{start}:{end}] (n={len(items)})", flush=True)
+
+    active_reader = reader_model
+    try:
+        r_llm = LLM(model=reader_model, gpu_memory_utilization=0.92, max_model_len=24576, trust_remote_code=True)
+    except Exception as e:
+        print(f"[v10 local shard {shard_idx}] {reader_model} failed ({e}), falling back to Qwen2.5-32B-Instruct-AWQ (awq_marlin)", flush=True)
+        active_reader = "Qwen/Qwen2.5-32B-Instruct-AWQ"
+        r_llm = LLM(model=active_reader, dtype="float16", quantization="awq_marlin", gpu_memory_utilization=0.90, max_model_len=24576, trust_remote_code=True)
+    r_tok = r_llm.get_tokenizer()
+
+    def _strip_think(txt: str) -> str:
+        return re.sub(r"<think>.*?</think>", "", txt, flags=re.S).strip()
+
+    def _cap_prompt(sp: str | None, up: str, max_tok: int = 22500) -> str:
+        msgs = ([{"role": "system", "content": sp}] if sp else []) + [{"role": "user", "content": up}]
+        try:
+            p = r_tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True, enable_thinking=False)
+        except TypeError:
+            p = r_tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
+        ids = r_tok.encode(p, add_special_tokens=False)
+        if len(ids) <= max_tok:
+            return p
+        keep_chars = int(len(up) * (max_tok / max(1, len(ids))) * 0.90)
+        up_t = up[:keep_chars] + "\n...[truncated]"
+        msgs = ([{"role": "system", "content": sp}] if sp else []) + [{"role": "user", "content": up_t}]
+        try:
+            return r_tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True, enable_thinking=False)
+        except TypeError:
+            return r_tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
+
+    lme_rules = (
+        "\n- IMPORTANT: Trust the pre-computed (X days / Y weeks / Z months before CURRENT_DATE) annotations for all date math. "
+        "If a fact, number, or location changed across dates, report ONLY the LATEST date's value."
+    )
+    hop1_sys = (
+        HOP1_LME_SYS
+        + lme_rules
+        + '\n- CRITICAL: If ANY fact, session, item to count, preference detail, or continuation is missing, output ONLY: `NEED_MORE: <keywords>`.'
+    )
+    final_sys = FINAL_LME_SYS + lme_rules
+
+    h1_prompts = [
+        _cap_prompt(hop1_sys, f"CURRENT_DATE: {it['question_date']}\nEXCERPTS:\n{it.get('context') or '(none)'}\n\nQUESTION: {it['question']}", 10000)
+        for it in items
+    ]
+    h1_outs = r_llm.generate(h1_prompts, SamplingParams(temperature=0.0, max_tokens=320), use_tqdm=False)
+    m_in = m_out = 0
+    hop2_indices: list[int] = []
+    scan_prompts: list[str] = []
+    h1_texts: list[str] = []
+    for i, (it, o) in enumerate(zip(items, h1_outs)):
+        m_in += len(o.prompt_token_ids)
+        m_out += len(o.outputs[0].token_ids)
+        txt = _strip_think(o.outputs[0].text)
+        h1_texts.append(txt)
+        q = it["question"]
+        if ("NEED_MORE:" in txt.upper()) or bool(COUNT_ORDER_RE.search(q)):
+            hop2_indices.append(i)
+            q_iso = it.get("question_date_iso")
+            if not q_iso and it.get("question_date"):
+                d_obj = parse_session_date(it["question_date"])
+                q_iso = d_obj.isoformat() if d_obj else None
+            hist = _build_user_history_text(raw_idx.get(it["question_id"], []), q_iso, max_turn_chars=1000)
+            sc_up = (
+                "You are an exhaustive verbatim evidence extractor.\n"
+                "Extract EVERY user message (copy its `[date | session_id]` header and exact key sentence/numbers verbatim) "
+                "relevant to answering the QUESTION, including ALL concrete examples, hyponyms, and synonyms.\n"
+                "Output ONLY the matching lines, or NONE.\n\n"
+                f"CURRENT_DATE: {it['question_date']}\nQUESTION: {q}\n\nFULL_USER_HISTORY:\n{hist}"
+            )
+            scan_prompts.append(_cap_prompt(None, sc_up, 22500))
+
+    print(f"[v10 local shard {shard_idx}] Pass 1 done ({time.time()-t0:.1f}s) -> scanning {len(hop2_indices)}/{len(items)} Qs", flush=True)
+    scan_texts: dict[int, str] = {}
+    if scan_prompts:
+        sc_outs = r_llm.generate(scan_prompts, SamplingParams(temperature=0.0, max_tokens=700), use_tqdm=False)
+        for i, o in zip(hop2_indices, sc_outs):
+            m_in += len(o.prompt_token_ids)
+            m_out += len(o.outputs[0].token_ids)
+            st = _strip_think(o.outputs[0].text).strip()
+            scan_texts[i] = "" if st.upper() == "NONE" else st
+
+    h2_prompts = []
+    for i in hop2_indices:
+        it = items[i]
+        ctx1 = it.get("context") or ""
+        q = it["question"]
+        q_iso = it.get("question_date_iso")
+        if not q_iso and it.get("question_date"):
+            d_obj = parse_session_date(it["question_date"])
+            q_iso = d_obj.isoformat() if d_obj else None
+        bm25_extra = _retrieve_hop2_extra(raw_idx.get(it["question_id"], []), [q], ctx1, q_iso, 1000, exhaustive=True, question=q)
+        secs = [ctx1]
+        if scan_texts.get(i):
+            secs.append(f"## Exhaustive Full-History User Matches (Self-Scan)\n{scan_texts[i]}")
+        if bm25_extra:
+            secs.append(f"## Additional Retrieved Excerpts (BM25)\n{bm25_extra}")
+        merged = "\n\n".join(s for s in secs if s)
+        h2_prompts.append(_cap_prompt(final_sys, f"CURRENT_DATE: {it['question_date']}\nEXCERPTS:\n{merged}\n\nQUESTION: {q}", 12000))
+
+    h2_preds: dict[int, str] = {}
+    if h2_prompts:
+        h2_outs = r_llm.generate(h2_prompts, SamplingParams(temperature=0.0, max_tokens=380), use_tqdm=False)
+        for i, o in zip(hop2_indices, h2_outs):
+            m_in += len(o.prompt_token_ids)
+            m_out += len(o.outputs[0].token_ids)
+            h2_preds[i] = _strip_think(o.outputs[0].text).strip()
+
+    out_recs = []
+    hop2_set = set(hop2_indices)
+    for i, it in enumerate(items):
+        r = dict(it)
+        r["prediction"] = h2_preds[i] if i in hop2_set else h1_texts[i]
+        r["hop2_used"] = i in hop2_set
+        r["correct"] = -1
+        r["judge_raw"] = "SKIPPED"
+        out_recs.append(r)
+
+    shard_res = {
+        "shard_idx": shard_idx,
+        "reader_model": active_reader,
+        "answer_input_tokens": m_in,
+        "answer_output_tokens": m_out,
+        "hop2_count": len(hop2_indices),
+        "elapsed_sec": round(time.time() - t0, 1),
+        "records": out_recs,
+    }
+    (results_dir / f"final_lme_v10_tier0_shard{shard_idx}.json").write_text(json.dumps(shard_res, indent=2), encoding="utf-8")
+    vol.commit()
+    print(f"[v10 local shard {shard_idx}] DONE {len(out_recs)} Qs (hop2={len(hop2_indices)}) in {time.time()-t0:.1f}s", flush=True)
+    return {k: v for k, v in shard_res.items() if k != "records"}
+
+
+@app.function(image=image, volumes={"/vol": vol}, timeout=3600)
+def run_v10_local_lme_parallel(n_shards: int = 4) -> dict:
+    """Fan out 100% open-source Tier 0 v10 (Qwen3-32B-FP8 + self-scanner) across 4x L40S GPUs."""
+    import time
+
+    t0 = time.time()
+    print(f"=== Launching {n_shards}x L40S shards for Tier 0 v10 (Qwen3-32B-FP8 + self-scanner) ===", flush=True)
+    summaries = list(eval_v10_local_lme_shard.starmap([(i, n_shards) for i in range(n_shards)]))
+    vol.reload()
+    results_dir = Path("/vol/results")
+    merged = []
+    ain = aout = h2c = 0
+    active_reader = summaries[0]["reader_model"] if summaries else "unknown"
+    for si in range(n_shards):
+        rp = results_dir / f"final_lme_v10_tier0_shard{si}.json"
+        if rp.exists():
+            rd = json.loads(rp.read_text(encoding="utf-8"))
+            merged.extend(rd.get("records", []))
+            ain += rd.get("answer_input_tokens", 0)
+            aout += rd.get("answer_output_tokens", 0)
+            h2c += rd.get("hop2_count", 0)
+    n = len(merged)
+    a_open = (ain / 1e6) * 0.15 + (aout / 1e6) * 0.40
+    res = {
+        "benchmark": f"LongMemEval-S (Tier 0 v10 100% Open-Source: {active_reader} + Self-Scanner)",
+        "reader_model": active_reader,
+        "total_questions": n,
+        "total_correct": -n,
+        "overall_accuracy": -1.0,
+        "hop2_rate": round(h2c / max(1, n), 4),
+        "answer_input_tokens": ain,
+        "answer_output_tokens": aout,
+        "cost_per_task_open_api_usd": round((a_open / max(1, n)) + 0.0029, 5),
+        "cost_per_task_reader_open_api_usd": round(a_open / max(1, n), 5),
+        "cost_per_task_self_hosted_usd": 0.0,
+        "elapsed_sec": round(time.time() - t0, 1),
+        "records": merged,
+    }
+    (results_dir / "final_lme_v10_tier0_local.json").write_text(json.dumps(res, indent=2), encoding="utf-8")
+    vol.commit()
+    print(f"\n=== TIER 0 v10 READY (n={n}, hop2={100*h2c/max(1,n):.1f}%, reader_open=${res['cost_per_task_reader_open_api_usd']:.5f}, self_hosted=$0.00, elapsed={time.time()-t0:.1f}s) ===", flush=True)
+    return {k: v for k, v in res.items() if k != "records"}

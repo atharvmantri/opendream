@@ -299,3 +299,36 @@ def test_oversized_dossier_truncated_when_always_include() -> None:
     assert len(res.dossiers) == 1
     assert "## user (dossier)" in res.context_text
     assert res.context_text.endswith("...")
+
+
+def test_smart_router_and_model_rates() -> None:
+    from scripts.eval_2hop_kiro import _model_rates, is_hard_query
+
+    # Simple single-session factual queries stay on fast/cheap Muse Ember 1.1
+    assert not is_hard_query("What instrument do I play?")
+    assert not is_hard_query("Where did I buy my coffee mug?")
+    # Multi-session / temporal / counting / preference / update cues escalate to Sonnet 5.6
+    assert is_hard_query("How many model kits have I built in total?")
+    assert is_hard_query("How many days ago did I go to the concert?")
+    assert is_hard_query("Can you recommend a hotel in Miami?")
+    assert is_hard_query("What is my favorite brand of camera lens?")
+    assert is_hard_query("Where am I currently living?")
+
+    assert _model_rates("opencode-go/muse-ember-1.1") == (0.07, 0.35)
+    assert _model_rates("claude-sonnet-5.6") == (3.00, 15.00)
+    assert _model_rates("claude-opus-5.5") == (5.00, 25.00)
+
+
+def test_build_user_history_text() -> None:
+    from scripts.eval_2hop_kiro import _build_user_history_text
+
+    turns = [
+        {"session_id": "s2", "turn_idx": 0, "date": "2023-05-20", "role": "user", "text": "user: I bought a ukulele."},
+        {"session_id": "s1", "turn_idx": 0, "date": "2023-05-10", "role": "assistant", "text": "assistant: Big essay..."},
+        {"session_id": "s1", "turn_idx": 1, "date": "2023-05-10", "role": "user", "text": "user: I play guitar."},
+    ]
+    out = _build_user_history_text(turns, "2023-05-30")
+    assert "Big essay" not in out
+    assert "guitar" in out and "ukulele" in out
+    assert out.index("guitar") < out.index("ukulele")
+    assert "20 days" in out and "before CURRENT_DATE" in out

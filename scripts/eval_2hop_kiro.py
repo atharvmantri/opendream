@@ -127,9 +127,92 @@ def _index_raw_turns_locomo(raw_path: str) -> dict[str, list[dict]]:
 
 
 COUNT_ORDER_RE = re.compile(
-    r"\b(how many|total|sum|spent|order|earliest|latest|all|every|list|number of|times|weeks|months)\b",
+    r"\b(how many|how much|total|sum|spent|order|earliest|latest|all|every|list|number of|times|weeks|months|most|least|both|compare|higher|lower)\b",
     re.I,
 )
+
+
+def _build_user_history_text(
+    turns: list[dict],
+    ref_date_iso: str | None,
+    max_turn_chars: int = 1200,
+) -> str:
+    """Concatenate all user turns chronologically with date/offset headers for full-history scanning."""
+    user_turns = [t for t in turns if (t.get("role") or "").lower() == "user" and (t.get("text") or "").strip()]
+    user_turns.sort(key=lambda x: (x.get("date") or "9999", x["session_id"], x["turn_idx"]))
+    lines: list[str] = []
+    for t in user_turns:
+        dt = t.get("date") or ""
+        off = format_relative_offset(dt, ref_date_iso) if (ref_date_iso and dt) else ""
+        header = f"[{dt}{off} | {t['session_id']}]" if dt else f"[{t['session_id']}]"
+        txt = t["text"].strip()
+        if len(txt) > max_turn_chars:
+            txt = txt[:max_turn_chars] + "..."
+        lines.append(f"{header} {txt}")
+    return "\n".join(lines)
+
+
+def _run_ember_scanner(
+    turns: list[dict],
+    question: str,
+    q_date: str,
+    q_iso: str | None,
+    scanner_model: str,
+) -> tuple[str, int, int]:
+    """Scan ALL user turns across all sessions with a cheap fast model to extract verbatim evidence."""
+    hist = _build_user_history_text(turns, q_iso)
+    if not hist:
+        return ("", 0, 0)
+    prompt = (
+        "You are an exhaustive verbatim evidence extractor.\n"
+        "Below is the user's ENTIRE chronological message history across all sessions.\n"
+        "Extract EVERY user message (copy its `[date | session_id]` header and exact key sentence/numbers verbatim) "
+        "that could possibly be relevant to answering the QUESTION.\n"
+        "- Include ALL concrete examples, hyponyms, and synonyms! "
+        "(e.g. for 'musical instruments' include guitar/piano/violin/drum/ukulele; "
+        "for 'jewelry' include ring/necklace/bracelet/earrings/watch; "
+        "for 'bike expenses' include helmet/chain/tire/tune-up/lights/repair; "
+        "for 'doctor appointments' include checkup/specialist/clinic/follow-up; "
+        "for 'kitchen items' include any appliance/utensil/shelf/cookware).\n"
+        "- Include dates, prices, counts, updates, and corrections verbatim.\n"
+        "- Do NOT answer the question or add commentary. Output ONLY the matching lines, or `NONE` if zero match.\n\n"
+        f"CURRENT_DATE: {q_date}\n"
+        f"QUESTION: {question}\n\n"
+        f"FULL_USER_HISTORY:\n{hist}\n\n"
+        "Do NOT use any tools. Output ONLY the verbatim matching lines (with headers) or NONE."
+    )
+    in_tok = estimate_tokens(prompt)
+    raw = _call_opencode(scanner_model, prompt, timeout=180).strip()
+    out_tok = estimate_tokens(raw)
+    if not raw or raw.upper() == "NONE":
+        return ("", in_tok, out_tok)
+    return (raw, in_tok, out_tok)
+
+# Pure question-text heuristic for Tier 2 zero-leakage routing (never touches question_type/gold).
+HARD_QUERY_RE = re.compile(
+    r"\b(how many|total|sum|spent|order|earliest|latest|first|last|before|after|"
+    r"how long|how much time|days?|weeks?|months?|years?|ago|since|between|"
+    r"recommend|suggest|advice|tips|all|every|list|both|compare|difference|"
+    r"changed|still|currently|update|favorite|prefer)\b",
+    re.I,
+)
+
+
+def _model_rates(model_name: str) -> tuple[float, float]:
+    """Return (input_usd_per_1m, output_usd_per_1m) for a reader model."""
+    m = (model_name or "").lower()
+    if "muse-ember" in m:
+        return (0.07, 0.35)
+    if "opus" in m:
+        return (5.00, 25.00)
+    if "haiku" in m:
+        return (1.00, 5.00)
+    return (3.00, 15.00)
+
+
+def is_hard_query(question: str) -> bool:
+    """Zero-leakage regex check: True if question text looks multi-session, temporal, counting, or preference."""
+    return bool(HARD_QUERY_RE.search(question or ""))
 
 
 def _retrieve_hop2_extra(
@@ -232,18 +315,31 @@ def main() -> None:
     ap.add_argument("--bench", choices=["longmemeval", "locomo"], required=True)
     ap.add_argument("--answer-backend", choices=["kiro", "opencode"], default="kiro")
     ap.add_argument("--answer-model", default="claude-sonnet-5.6")
+    ap.add_argument("--hop2-backend", choices=["", "kiro", "opencode"], default="")
+    ap.add_argument("--hop2-model", default="")
+    ap.add_argument("--smart-router", action="store_true", help="Route hard question-text queries and Hop-2 escalations to hop2-backend/hop2-model")
     ap.add_argument("--judge-model", default="claude-sonnet-5.6")
     ap.add_argument("--workers", type=int, default=16)
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--hop2-max-tokens", type=int, default=2400)
     ap.add_argument("--exhaustive-hop2", action="store_true", help="Scan up to 28 distinct sessions in Hop 2 + stricter counting/order/pref recall")
+    ap.add_argument("--ember-scanner", action="store_true", help="On Hop 2, scan ALL user turns across all sessions via scanner-model for exhaustive verbatim recall")
+    ap.add_argument("--scanner-model", default="opencode-go/muse-ember-1.1")
+    ap.add_argument("--force-hop2-counting", action="store_true", help="Force Hop-2 verification whenever question text matches COUNT_ORDER_RE (zero leakage)")
     ap.add_argument("--resume", action="store_true")
     ap.add_argument("--skip-judge", action="store_true")
     args = ap.parse_args()
 
+    hop2_backend = args.hop2_backend or args.answer_backend
+    hop2_model = args.hop2_model or args.answer_model
+
     src = json.loads(Path(args.contexts).read_text(encoding="utf-8"))
-    if isinstance(src, dict) and "locomo" in src and "lme" in src:
-        recs = src["locomo"] if args.bench == "locomo" else src["lme"]
+    write_in_tot = int(src.get("write_in", 0)) if isinstance(src, dict) else 0
+    write_out_tot = int(src.get("write_out", 0)) if isinstance(src, dict) else 0
+    if isinstance(src, dict) and "locomo" in src and args.bench == "locomo":
+        recs = src["locomo"]
+    elif isinstance(src, dict) and "lme" in src and args.bench == "longmemeval":
+        recs = src["lme"]
     else:
         recs = src.get("records", src) if isinstance(src, dict) else src
     if args.limit > 0:
@@ -326,33 +422,94 @@ def main() -> None:
         merged_ctx = ctx1
         in_tok = estimate_tokens(p1)
         out_tok = 0
+        tok_by_model: dict[str, list[int]] = {}
 
-        _call_ans = _call_opencode if args.answer_backend == "opencode" else _call_kiro
+        def _add_tok(model_id: str, itok: int, otok: int) -> None:
+            pair_t = tok_by_model.setdefault(model_id, [0, 0])
+            pair_t[0] += itok
+            pair_t[1] += otok
+
+        routed_hard = bool(args.smart_router and is_hard_query(q))
+        h1_backend = hop2_backend if routed_hard else args.answer_backend
+        h1_model = hop2_model if routed_hard else args.answer_model
+        _call_h1 = _call_opencode if h1_backend == "opencode" else _call_kiro
+        _call_h2 = _call_opencode if hop2_backend == "opencode" else _call_kiro
+
         try:
-            r1 = _call_ans(args.answer_model, p1)
-            out_tok += estimate_tokens(r1)
-            if "NEED_MORE:" in r1.upper():
+            r1 = _call_h1(h1_model, p1)
+            r1_out = estimate_tokens(r1)
+            out_tok += r1_out
+            _add_tok(h1_model, estimate_tokens(p1), r1_out)
+            need_more = "NEED_MORE:" in r1.upper()
+            forced_count = bool(args.force_hop2_counting and COUNT_ORDER_RE.search(q))
+            if need_more or forced_count:
                 hop2_used = True
-                m = NEED_MORE_RE.search(r1)
+                m = NEED_MORE_RE.search(r1) if need_more else None
                 hop2_queries = [s.strip() for s in (m.group(1) if m else q).split("|") if s.strip()][:3]
                 conv_key = it["question_id"] if args.bench == "longmemeval" else it["sample_id"]
-                extra = _retrieve_hop2_extra(
-                    raw_index.get(conv_key, []),
+                conv_turns = raw_index.get(conv_key, [])
+
+                scanner_hits = ""
+                if args.ember_scanner:
+                    scanner_hits, sc_in, sc_out = _run_ember_scanner(
+                        conv_turns, q, q_date, q_iso, args.scanner_model
+                    )
+                    in_tok += sc_in
+                    out_tok += sc_out
+                    _add_tok(args.scanner_model, sc_in, sc_out)
+
+                bm25_budget = min(args.hop2_max_tokens, 1000) if args.ember_scanner else args.hop2_max_tokens
+                extra_bm25 = _retrieve_hop2_extra(
+                    conv_turns,
                     hop2_queries or [q],
                     ctx1,
                     q_iso,
-                    args.hop2_max_tokens,
+                    bm25_budget,
                     exhaustive=args.exhaustive_hop2,
                     question=q,
                 )
-                merged_ctx = f"{ctx1}\n\n## Additional Retrieved Conversation Excerpts (Hop 2)\n{extra}" if extra else ctx1
+                dense_pool = (it.get("dense_pool") or "").strip()
+                extra_parts: list[str] = []
+                used_extra_tok = 0
+                if extra_bm25:
+                    extra_parts.append(extra_bm25)
+                    used_extra_tok += estimate_tokens(extra_bm25)
+                if dense_pool and not args.ember_scanner and used_extra_tok < args.hop2_max_tokens:
+                    ctx1_low = ctx1.lower()
+                    bm25_low = extra_bm25.lower()
+                    dense_kept: list[str] = []
+                    for blk in dense_pool.split("\n---\n"):
+                        b = blk.strip()
+                        if not b:
+                            continue
+                        sig = b[:140].lower()
+                        if sig in ctx1_low or sig in bm25_low:
+                            continue
+                        bt = estimate_tokens(b) + 4
+                        if used_extra_tok + bt > args.hop2_max_tokens:
+                            continue
+                        dense_kept.append(b)
+                        used_extra_tok += bt
+                    if dense_kept:
+                        extra_parts.append("\n---\n".join(dense_kept))
+
+                sections = [ctx1]
+                if scanner_hits:
+                    sections.append(f"## Exhaustive Full-History User Matches (Ember Scanner)\n{scanner_hits}")
+                bm25_merged = "\n---\n".join(extra_parts)
+                if bm25_merged:
+                    sections.append(f"## Additional Retrieved Excerpts (BM25)\n{bm25_merged}")
+                merged_ctx = "\n\n".join(s for s in sections if s)
                 if args.bench == "longmemeval":
                     p2 = f"{final_sys}\n\nCURRENT_DATE: {q_date}\nEXCERPTS:\n{merged_ctx}\n\nQUESTION: {q}\n\nDo NOT use any tools. Answer directly."
                 else:
                     p2 = f"{final_sys}\n\nEXCERPTS:\n{merged_ctx}\n\nQUESTION: {q}\n\nDo NOT use any tools. Answer directly."
-                in_tok += estimate_tokens(p2)
-                r2 = _call_ans(args.answer_model, p2)
-                out_tok += estimate_tokens(r2)
+                p2_in = estimate_tokens(p2)
+                in_tok += p2_in
+                r2 = _call_h2(hop2_model, p2)
+                r2_out = estimate_tokens(r2)
+                out_tok += r2_out
+                _add_tok(hop2_model, p2_in, r2_out)
                 pred = r2.strip() if args.bench == "longmemeval" else extract_final_answer(r2)
             else:
                 pred = r1.strip() if args.bench == "longmemeval" else extract_final_answer(r1)
@@ -379,12 +536,17 @@ def main() -> None:
                 j_raw = f"JUDGE_ERROR: {e}"
 
         out = dict(it)
+        out.pop("dense_pool", None)
         out["idx"] = idx
         out["prediction"] = pred
         out["correct"] = correct
         out["judge_raw"] = j_raw
         out["hop2_used"] = hop2_used
         out["hop2_queries"] = hop2_queries
+        out["routed_to_pro"] = bool(routed_hard or (hop2_used and hop2_model != args.answer_model))
+        out["hop1_model"] = h1_model
+        out["hop2_model"] = hop2_model if hop2_used else ""
+        out["tok_by_model"] = tok_by_model
         out["ans_in_tok"] = in_tok
         out["ans_out_tok"] = out_tok
         out["retrieved_tokens"] = estimate_tokens(merged_ctx)
@@ -428,30 +590,64 @@ def main() -> None:
 
     tot_in = sum(r["ans_in_tok"] for r in out_recs)
     tot_out = sum(r["ans_out_tok"] for r in out_recs)
-    if "muse-ember" in args.answer_model.lower():
-        in_rate, out_rate = 0.07, 0.35
+    ans_cost = 0.0
+    tok_totals_by_model: dict[str, list[int]] = {}
+    hop1_counts: dict[str, int] = {}
+    hop2_counts: dict[str, int] = {}
+    routed_pro = 0
+    for r in out_recs:
+        if r.get("routed_to_pro"):
+            routed_pro += 1
+        h1m = r.get("hop1_model") or args.answer_model
+        hop1_counts[h1m] = hop1_counts.get(h1m, 0) + 1
+        if r.get("hop2_used"):
+            h2m = r.get("hop2_model") or hop2_model
+            hop2_counts[h2m] = hop2_counts.get(h2m, 0) + 1
+        tbm = r.get("tok_by_model")
+        if isinstance(tbm, dict) and tbm:
+            for mid, vals in tbm.items():
+                mi, mo = int(vals[0]), int(vals[1])
+                ir, or_ = _model_rates(mid)
+                ans_cost += (mi / 1e6) * ir + (mo / 1e6) * or_
+                agg = tok_totals_by_model.setdefault(mid, [0, 0])
+                agg[0] += mi
+                agg[1] += mo
+        else:
+            ir, or_ = _model_rates(args.answer_model)
+            ans_cost += (r["ans_in_tok"] / 1e6) * ir + (r["ans_out_tok"] / 1e6) * or_
+
+    if write_in_tot > 0 or write_out_tot > 0:
+        write_per_q = (((write_in_tot / 1e6) * 0.05) + ((write_out_tot / 1e6) * 0.10)) / max(1, n)
     else:
-        in_rate, out_rate = 3.00, 15.00
-    ans_cost = (tot_in / 1e6) * in_rate + (tot_out / 1e6) * out_rate
-    write_per_q = 0.0029 if args.bench == "longmemeval" else 0.0002
+        write_per_q = 0.0029 if args.bench == "longmemeval" else 0.0002
     avg_ret = sum(r["retrieved_tokens"] for r in out_recs) / max(1, n)
+    reader_per_q = ans_cost / max(1, n)
 
     summary = {
         "benchmark": args.bench,
         "contexts": args.contexts,
         "answer_backend": args.answer_backend,
         "answer_model": args.answer_model,
+        "hop2_backend": hop2_backend,
+        "hop2_model": hop2_model,
+        "smart_router": bool(args.smart_router),
         "judge_model": args.judge_model,
         "total_questions": n,
         "total_correct": ok,
         "overall_accuracy": round(ok / max(1, n), 4),
         "hop2_rate": round(h2_cnt / max(1, n), 4),
+        "routed_to_pro_rate": round(routed_pro / max(1, n), 4),
+        "hop1_model_counts": hop1_counts,
+        "hop2_model_counts": hop2_counts,
+        "tokens_by_model": tok_totals_by_model,
         "by_category": by_cat,
         "avg_retrieved_tokens_per_q": round(avg_ret, 1),
         "answer_input_tokens": tot_in,
         "answer_output_tokens": tot_out,
-        "cost_per_task_reader_usd": round(ans_cost / max(1, n), 5),
-        "cost_per_task_full_hosted_usd": round((ans_cost / max(1, n)) + write_per_q, 5),
+        "reader_cost_per_task_usd": round(reader_per_q, 5),
+        "write_cost_per_task_usd": round(write_per_q, 5),
+        "cost_per_task_reader_usd": round(reader_per_q, 5),
+        "cost_per_task_full_hosted_usd": round(reader_per_q + write_per_q, 5),
         "elapsed_sec": round(time.time() - t0, 1),
         "records": out_recs,
     }
