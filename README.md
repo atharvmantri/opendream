@@ -1,87 +1,206 @@
-# OpenDream + Dreamer-1-7B
+<p align="center"><img src="docs/assets/banner.png" alt="OpenDream. Memory for AI agents that goes back and checks." width="100%"></p>
 
-Open-source **dual-tier bitemporal memory engine**, fine-tuned **`Dreamer-1-7B`** memory writer, and **full-user-history Hop-2 scanner** — built as a transparent, reproducible, multi-tier alternative to closed-source dreaming APIs like Supermemory Learner-1.
+<p align="center">
+  <a href="#try-it"><b>Try it</b></a> ·
+  <a href="#results"><b>Results</b></a> ·
+  <a href="#how-it-works"><b>How it works</b></a> ·
+  <a href="#use-it-with-a-model"><b>Use it with a model</b></a> ·
+  <a href="#reproduce-the-runs"><b>Reproduce</b></a> ·
+  <a href="#limits"><b>Limits</b></a>
+</p>
 
-## Final Verified Leaderboard (see [BENCHMARKS.md](BENCHMARKS.md) for full ablations & methodology)
+OpenDream gives an AI agent long-term memory. It turns chats into short dated facts and searches them when a question comes in. If the search isn't enough, it rereads everything the user has said before answering.
 
-Exact datasets & upstream judge prompts matching `supermemoryai/memorybench`:
-- **LongMemEval-S** (`xiaowu0162/longmemeval-cleaned`): **500 Qs**, all 6 categories, verbatim `evaluate_qa.py` prompt judged by `claude-sonnet-5.6`.
-- **LoCoMo** (`snap-research/locomo`): **1,540 Qs** (categories 1–4), verbatim Mem0 `ACCURACY_PROMPT` judge.
+OpenDream Pro gets **97.8%** on LongMemEval-S (489 of 500 questions). Supermemory reports 94.0% for Learner-1.
 
-| Tier | Stack (1 Dreamer + Reader) | LongMemEval-S (500 Qs) | LoCoMo (1,540 Qs) | Reader `$/task` | Full Hosted `$/task` (LME-S / Real App) | Self-Hosted |
-|---|---|---:|---:|---:|---:|---:|
-| **Supermemory Learner-1 (ref)** | Closed `Learner-1` + `Sonnet 5.5` | `94.0%` | `93.0%` | `n/a*` | `n/a*` | No (closed) |
-| **Tier 0: `OpenDream-Local` v10** | `Dreamer-1-7B` + `Qwen3-32B-FP8` self-scanner | **`69.20%`** (346/500) | **`86.88%`** *(v4)* | `$0.00253` open API | `$0.00543` / `$0.00273` | **`$0.00000`** |
-| **Tier 1: `OpenDream-Lite` v10** | `Dreamer-1-7B` + `Muse Ember 1.1` + Ember Scanner | **`93.60%`** (468/500) | — | **`$0.00144`** *(18.5× cheaper than Pro)* | **`$0.00434`** / `$0.00164` | Hybrid |
-| **Tier 2: `OpenDream-Balanced` v10** | `Dreamer-1-7B` + Smart Router (`Ember 1.1` ↔ `Sonnet 5.6`) | **`97.00%`** (485/500) | — | **`$0.01750`** *(34% cheaper than Pro)* | **`$0.02040`** / `$0.01770` | Hybrid |
-| **Tier 3: `OpenDream-Pro` v10** | `Dreamer-1-7B` + `Sonnet 5.6` Hop-1 + `Opus 5.5` Hop-2 | **`97.80%`** (489/500) | **`94.42%`** *(v8, `$0.01164`)* | **`$0.02670`** | `$0.02960` / `$0.02690` | Hybrid |
+<p align="center"><a href="docs/assets/demo.mp4"><img src="docs/assets/demo.gif" alt="Animation of a real benchmark question about hours spent playing games. Search alone finds four of five games and answers 135. OpenDream Pro rereads all 215 user messages, finds the missing one and answers 140, which is correct." width="100%"></a></p>
+<p align="center"><sub>A real question from the benchmark. The user mentioned the missing game in passing, while asking for recommendations. <a href="docs/assets/demo.mp4">Watch the full-quality video</a>.</sub></p>
 
-> *\*Supermemory published `$0.028/task` on their own 262-question internal benchmark (50 search results, `Sonnet 5.5` reader), not on LongMemEval-S or LoCoMo. Accuracy is compared apples-to-apples on the exact LongMemEval-S (500 Qs) and LoCoMo (1,540 Qs) benchmarks; OpenDream cost comparisons above are strictly within LongMemEval-S (e.g., Lite `$0.00144` is **18.5× cheaper** than Pro `$0.02670` and **11.3× cheaper** than `v8` Sonnet 5.6 `$0.01632`).*
+## Try it
 
-### Apples-to-Apples Retrieval Baseline (`OpenDream v8`, NO full-history scanner)
-- **LoCoMo (1,540 Qs, `Dreamer-1-7B v2` + `Sonnet 5.6`):** **`94.42%`** (`1,454/1,540`) @ **`$0.01164/task` reader** / `$0.01184` full hosted (**`+1.42 pts`** above Learner-1 `93.0%`).
-- **LongMemEval-S (500 Qs, `Dreamer-1-7B v2` + `Sonnet 5.6`):** **`93.80%`** (`469/500`) @ **`$0.01632/task` reader** / `$0.01922` full hosted (**within 1 question** of Learner-1 `94.0%`).
-
-## Why `OpenDream v10` Jumped `+4.0` to `+7.0` Points
-1. **88% of a 122k-token haystack is verbose assistant prose.** All user turns across all 45 LongMemEval-S sessions combined are only **`14,920` tokens median**.
-2. **The `$0.001` Full-User-History Scanner:** On Hop-2 (`NEED_MORE:` OR zero-leakage `COUNT_ORDER_RE` question-text regex), scanning all user turns with `Muse Ember 1.1` (`$0.07/1M` in) eliminates lexical BM25 blind spots (`musical instruments` → *guitar/ukulele/piano*, `jewelry` → *ring/necklace/earrings*) and returns only `~250–600` surgical verbatim tokens.
-   - `OpenDream-Lite` (`Muse Ember 1.1`): `86.60%` → **`93.60%`** (**`+7.00 pts`**, `multi-session` `+12.8 pts`, `temporal-reasoning` `+11.2 pts`).
-   - `OpenDream-Pro` (`Sonnet 5.6` + `Opus 5.5` Hop-2): `93.80%` → **`97.80%`** (**`+4.00 pts`**, `multi-session` **`98.5%`**, `temporal-reasoning` **`98.5%`**, `knowledge-update` **`98.7%`**, `single-session-user` **`100.0%`**).
-
-## Architecture
-
-1. **Tier-0 Salience & Novelty Gate (`opendream/gate.py`)** — Zero-LLM filter drops pure greetings/filler turns before waking the extractor.
-2. **Deterministic Temporal Anchoring (`opendream/temporal.py`)** — Resolves relative dates into ISO-8601 + explicit `(X days / Y weeks / Z months before CURRENT_DATE)` offsets before extraction and retrieval.
-3. **Tier-1 Compact Extractor: `Dreamer-1-7B` (`training/`)** — Fine-tuned `Qwen2.5-7B-Instruct` emitting ultra-compact JSON delta ops (`ADD`, `UPDATE`, `EXTEND`, `DERIVE`, `FORGET`) with zero filler prose (**4.52× fewer write output tokens** than base `Qwen2.5-7B-Instruct`). Trained strictly on disjoint synthetic OpenDojo worlds (**zero benchmark data leakage**).
-4. **Dual-Tier Bitemporal Store (`opendream/store.py`)** — Atomic facts with `SUPERSEDES`/`EXTENDS`/`DERIVES` edges + offline contradiction-resolved `EntityDossier` summaries.
-5. **Hybrid Graph + Cross-Encoder Retriever + Full-History Scanner (`opendream/retriever.py`, `scripts/eval_2hop_kiro.py`)** — BM25 + dense (`BAAI/bge-large-en-v1.5`) + `BAAI/bge-reranker-v2-m3`, overlapping stride-2 windows, sort-after-pack ordering, zero-leakage smart routing, and Hop-2 full-user-turn verbatim scanning.
-
-## Quickstart & Verification
+This runs on your machine with no API key and no model download. You need Python 3.10 or newer.
 
 ```bash
-pip install -e ".[dev,retrieval]"
-PYTHONPATH=. python3 -m pytest -q tests/test_core.py   # 16 passed
+git clone https://github.com/atharvmantri/opendream.git
+cd opendream
+pip install -e .
 ```
 
-### Reproduce Multi-Tier `OpenDream v10` Evaluations
+Alice moves from Austin to Seattle. The new fact replaces the old one, and the old one stays on record.
+
+```python
+from opendream.retriever import HybridRetriever
+from opendream.schema import DeltaOp, OpType
+from opendream.store import OpenDreamStore
+
+store = OpenDreamStore("demo")
+[home] = store.apply_ops(
+    [DeltaOp(op=OpType.ADD, entity="Alice", predicate="city", fact="Alice lives in Austin.")],
+    session_date="2026-01-10",
+)
+store.apply_ops(
+    [DeltaOp(op=OpType.UPDATE, entity="Alice", predicate="city", fact="Alice moved to Seattle.", target_id=home.id)],
+    session_date="2026-09-01",
+)
+
+memory = HybridRetriever(store)
+print(memory.retrieve("Where does Alice live now?").context_text)
+```
+
+```text
+## Relevant Memories
+- [event:2026-09-01] Alice moved to Seattle.
+- [event:2026-01-10] Alice lives in Austin. (PREVIOUS)
+```
+
+Put that text in your agent's prompt and it can answer both "where does Alice live?" and "where did she live before?".
+
+## Results
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/accuracy-cost-dark.png">
+    <img src="docs/assets/accuracy-cost-light.png" alt="Accuracy against answering cost per question on LongMemEval-S. OpenDream Lite 93.6% at $0.0014, Balanced 97.0% at $0.0175, Pro 97.8% at $0.0267. Supermemory 94.0%, plotted at $0.028." width="100%">
+  </picture>
+</p>
+<p align="center"><sub>LongMemEval-S, 500 questions. *Supermemory's $0.028 comes from its own internal benchmark. It has not published a cost for LongMemEval-S.</sub></p>
+
+| | Who answers | LongMemEval-S | Answering cost | With memory writing |
+|---|---|---:|---:|---:|
+| **OpenDream Pro** | Sonnet 5.6, then Opus 5.5 after a reread | **97.8%** | $0.0267 | $0.0296 |
+| **OpenDream Balanced** | Muse Ember 1.1 or Sonnet 5.6, picked per question | **97.0%** | $0.0175 | $0.0204 |
+| **OpenDream Lite** | Muse Ember 1.1 | **93.6%** | $0.0014 | $0.0043 |
+| Supermemory Learner-1 | Sonnet 5.5 | 94.0% | $0.028* | not published |
+
+Costs are per question, estimated from text length and list prices. They leave out the cost of grading.
+
+On LoCoMo (1,540 questions), an earlier search-only version scored **94.4%**. Supermemory reports 93.0%. We haven't run the current tiers on LoCoMo.
+
+### What the reread adds
+
+The same model, Muse Ember 1.1, with and without the reread:
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/history-scan-dark.png">
+    <img src="docs/assets/history-scan-light.png" alt="Accuracy by question type without and with the history scan. Across several sessions 76.7 to 89.5. Dates and time 83.5 to 94.7. Facts that changed 93.6 to 96.2. Said by the assistant 96.4 to 98.2. Said by the user 98.6, no change. Preferences 80.0, no change." width="100%">
+  </picture>
+</p>
+
+Most of the gain is on questions whose answer is spread over several chats, and on questions about dates.
+
+## How it works
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/how-it-works-dark.png">
+    <img src="docs/assets/how-it-works-light.png" alt="Writing memories: chat, gate, Dreamer-1-7B, store. Answering a question: search the store, answer if the first pass is sure, otherwise reread every user message and then answer." width="100%">
+  </picture>
+</p>
+
+1. **Gate.** Greetings and filler are dropped before any model runs. [`gate.py`](opendream/gate.py)
+2. **Dates.** "Last Tuesday" becomes a real date, using the date of the chat. [`temporal.py`](opendream/temporal.py)
+3. **Write.** Dreamer-1-7B, a fine-tuned Qwen2.5-7B, turns the chat into facts to add, update, extend, derive or forget. [`dreamer.py`](opendream/dreamer.py)
+4. **Store.** Each fact keeps its date and a link to the fact it replaced. [`store.py`](opendream/store.py)
+5. **Search.** Keyword and embedding search run together, then a reranker sorts the results. [`retriever.py`](opendream/retriever.py)
+6. **Reread.** If the first pass is unsure, or the question asks for a count or an order, a cheap model reads every user message and pulls out what matters. Pro did this on 63% of questions. For now this step lives in the benchmark script, not the package. [`eval_2hop_kiro.py`](scripts/eval_2hop_kiro.py)
+
+## Use it with a model
+
+Point `LLMClient` at any OpenAI-compatible server and OpenDream will write the memories for you. The Dreamer-1-7B weights aren't public yet, so use a model you already run.
+
+```python
+from opendream.dreamer import OpenDreamPipeline
+from opendream.llm_client import LLMClient
+from opendream.retriever import HybridRetriever
+from opendream.schema import SessionTurn
+from opendream.store import OpenDreamStore
+
+store = OpenDreamStore("alice")
+writer = LLMClient(base_url="http://localhost:8000/v1", model="your-model", api_key="your-key")
+pipeline = OpenDreamPipeline(store, writer)
+
+pipeline.ingest_session(
+    [SessionTurn(speaker="user", text="I finished Celeste last night. It took me 10 hours.")],
+    session_id="chat-1",
+    session_date_raw="2026-05-27",
+)
+
+print(HybridRetriever(store).retrieve("How long did Celeste take?").context_text)
+```
+
+By default, search uses keywords only. For embeddings and reranking, install `pip install -e ".[retrieval]"` and pass your own `embed_fn` and `rerank_fn` to `HybridRetriever`.
+
+## Reproduce the runs
 
 ```bash
-# Tier 1: OpenDream-Lite (Muse Ember 1.1 + Ember Scanner)
-python3 scripts/eval_2hop_kiro.py --contexts results/contexts_v4.json \
-  --raw-data external/data/longmemeval_s_cleaned.json --out results/final_lme_v10_tier1_lite.json \
-  --bench longmemeval --answer-backend opencode --answer-model opencode-go/muse-ember-1.1 \
-  --ember-scanner --force-hop2-counting --exhaustive-hop2 --workers 16 --hop2-max-tokens 1200 --skip-judge --resume
+pip install -e ".[dev]"
+python -m pytest -q tests/test_core.py
+```
 
-# Tier 2: OpenDream-Balanced (Zero-Leakage Smart Router: Ember 1.1 <-> Sonnet 5.6)
-python3 scripts/eval_2hop_kiro.py --contexts results/contexts_v4.json \
-  --raw-data external/data/longmemeval_s_cleaned.json --out results/final_lme_v10_tier2_balanced.json \
-  --bench longmemeval --answer-backend opencode --answer-model opencode-go/muse-ember-1.1 \
-  --hop2-backend kiro --hop2-model claude-sonnet-5.6 --smart-router \
-  --ember-scanner --force-hop2-counting --exhaustive-hop2 --workers 16 --hop2-max-tokens 1200 --skip-judge --resume
+<details>
+<summary><b>Run the LongMemEval-S tiers</b></summary>
 
-# Tier 3: OpenDream-Pro (Sonnet 5.6 Hop-1 + Opus 5.5 Hop-2 + Ember Scanner)
+<br>
+
+You need three things that aren't in this repo:
+
+- `external/data/longmemeval_s_cleaned.json`, from [xiaowu0162/longmemeval-cleaned](https://huggingface.co/datasets/xiaowu0162/longmemeval-cleaned)
+- `results/contexts_v4.json`, the search results for each question, built by the ingest and retrieval steps in [`modal_app.py`](modal_app.py)
+- the `kiro` and `opencode` command-line tools, signed in, which make the model calls
+
+These commands write the answers. Grading is a separate step, so drop `--skip-judge` to grade in the same run.
+
+**Pro**
+
+```bash
 python3 scripts/eval_2hop_kiro.py --contexts results/contexts_v4.json \
-  --raw-data external/data/longmemeval_s_cleaned.json --out results/final_lme_v10_tier3_pro.json \
+  --raw-data external/data/longmemeval_s_cleaned.json --out results/lme_pro.json \
   --bench longmemeval --answer-backend kiro --answer-model claude-sonnet-5.6 \
   --hop2-backend kiro --hop2-model claude-opus-5.5 \
   --ember-scanner --force-hop2-counting --exhaustive-hop2 --workers 16 --hop2-max-tokens 1200 --skip-judge --resume
-
-# Tier 0: 100% Open-Source Self-Hosted (4x L40S, $0.00 self-hosted)
-modal run modal_app.py::run_v10_local_lme_parallel --n-shards 4
 ```
 
-### Trained Checkpoints on Modal Volume `opendream-vol`
-- `/vol/checkpoints/dreamer1-7b-v2-merged` (101 OpenDojo worlds + 1,000 structured SFT + 60-step GRPO)
-- `/vol/checkpoints/dreamer1-7b-v3-merged` (450 rich OpenDojo worlds + numeric/currency/preference/update GRPO — 80 steps)
+**Balanced**
 
-## Repo Structure
+```bash
+python3 scripts/eval_2hop_kiro.py --contexts results/contexts_v4.json \
+  --raw-data external/data/longmemeval_s_cleaned.json --out results/lme_balanced.json \
+  --bench longmemeval --answer-backend opencode --answer-model opencode-go/muse-ember-1.1 \
+  --hop2-backend kiro --hop2-model claude-sonnet-5.6 --smart-router \
+  --ember-scanner --force-hop2-counting --exhaustive-hop2 --workers 16 --hop2-max-tokens 1200 --skip-judge --resume
+```
 
+**Lite**
+
+```bash
+python3 scripts/eval_2hop_kiro.py --contexts results/contexts_v4.json \
+  --raw-data external/data/longmemeval_s_cleaned.json --out results/lme_lite.json \
+  --bench longmemeval --answer-backend opencode --answer-model opencode-go/muse-ember-1.1 \
+  --ember-scanner --force-hop2-counting --exhaustive-hop2 --workers 16 --hop2-max-tokens 1200 --skip-judge --resume
 ```
-opendream/      # Core engine (schema, temporal, gate, store, retriever, dreamer, cost, llm_client)
-training/       # Disjoint synthetic OpenDojo world generator, LoRA SFT, and verifiable GRPO trainer
-scripts/        # Multi-tier 2-hop + Ember scanner harness, rejudge script, live dashboard server
-tests/          # Unit & regression tests (16/16 passing)
-modal_app.py    # End-to-end Modal L40S training, ingest, and open-source vLLM evaluation suite
-BENCHMARKS.md   # Full verified leaderboard, per-category tables, and failed ablations
-Modelfile       # Ollama self-hosted config for Dreamer-1-7B
+
+</details>
+
+## Limits
+
+- **Different answering models.** Supermemory's 94.0% used Sonnet 5.5 and a single search. Pro uses newer models and a second pass, so part of the gap comes from those.
+- **Prompt examples that match test questions.** The reread prompt lists five example topics that also appear in five test questions. If you count all five as wrong, Pro scores 96.8%.
+- **Tuned on the same test.** Each tier was run once, and we compared many versions on these 500 questions. The 95% interval for Pro is 96.1% to 98.8%.
+- **Preferences are the weak spot.** Pro gets 86.7% on questions about what a user likes. The search-only version got 96.7%.
+- **Two different graders.** Sonnet 5.6 graded LongMemEval-S. Qwen2.5-32B graded LoCoMo.
+
+## What's in the repo
+
+```text
+opendream/      the memory engine: gate, dates, writer, store, search
+training/       synthetic chat generator and training code for Dreamer-1-7B
+scripts/        benchmark runner, grading and dashboard
+tests/          tests for the engine
+modal_app.py    training and benchmark jobs on Modal
+BENCHMARKS.md   the full benchmark log, including what didn't work
 ```
+
+## License
+
+MIT
