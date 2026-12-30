@@ -12,7 +12,9 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import json
+import random
 import re
+import subprocess
 import sys
 import threading
 import time
@@ -41,6 +43,32 @@ from scripts.eval_opendream_v4_2hop import (
 )
 
 NEED_MORE_RE = re.compile(r"NEED_MORE:\s*(.+)", re.I)
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[a-zA-Z]")
+
+
+def _call_opencode(model: str, prompt: str, timeout: int = 180) -> str:
+    last_err: Exception | None = None
+    for attempt in range(5):
+        try:
+            proc = subprocess.run(
+                ["opencode", "run", "--archived", "-m", model],
+                input=prompt,
+                text=True,
+                capture_output=True,
+                timeout=timeout,
+                cwd="/tmp",
+            )
+            raw = ANSI_RE.sub("", proc.stdout or "").strip()
+            lines = [ln for ln in raw.splitlines() if not ln.strip().startswith("> build ·")]
+            cleaned = "\n".join(lines).strip()
+            if proc.returncode == 0 and cleaned:
+                return cleaned
+            err_msg = ANSI_RE.sub("", (proc.stderr or proc.stdout or "")).strip()
+            last_err = RuntimeError(f"opencode exit={proc.returncode}: {err_msg[:240]}")
+        except Exception as e:
+            last_err = e
+        time.sleep(min(20.0, (2.0 ** attempt) + random.uniform(0.3, 1.2)))
+    raise RuntimeError(f"opencode failed after 5 attempts: {last_err}")
 
 
 def _index_raw_turns_lme(raw_path: str) -> dict[str, list[dict]]:
@@ -202,6 +230,7 @@ def main() -> None:
     ap.add_argument("--raw-data", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--bench", choices=["longmemeval", "locomo"], required=True)
+    ap.add_argument("--answer-backend", choices=["kiro", "opencode"], default="kiro")
     ap.add_argument("--answer-model", default="claude-sonnet-5.6")
     ap.add_argument("--judge-model", default="claude-sonnet-5.6")
     ap.add_argument("--workers", type=int, default=16)
@@ -298,8 +327,9 @@ def main() -> None:
         in_tok = estimate_tokens(p1)
         out_tok = 0
 
+        _call_ans = _call_opencode if args.answer_backend == "opencode" else _call_kiro
         try:
-            r1 = _call_kiro(args.answer_model, p1)
+            r1 = _call_ans(args.answer_model, p1)
             out_tok += estimate_tokens(r1)
             if "NEED_MORE:" in r1.upper():
                 hop2_used = True
@@ -321,7 +351,7 @@ def main() -> None:
                 else:
                     p2 = f"{final_sys}\n\nEXCERPTS:\n{merged_ctx}\n\nQUESTION: {q}\n\nDo NOT use any tools. Answer directly."
                 in_tok += estimate_tokens(p2)
-                r2 = _call_kiro(args.answer_model, p2)
+                r2 = _call_ans(args.answer_model, p2)
                 out_tok += estimate_tokens(r2)
                 pred = r2.strip() if args.bench == "longmemeval" else extract_final_answer(r2)
             else:
@@ -398,12 +428,18 @@ def main() -> None:
 
     tot_in = sum(r["ans_in_tok"] for r in out_recs)
     tot_out = sum(r["ans_out_tok"] for r in out_recs)
-    ans_cost = (tot_in / 1e6) * 3.00 + (tot_out / 1e6) * 15.00
+    if "muse-ember" in args.answer_model.lower():
+        in_rate, out_rate = 0.07, 0.35
+    else:
+        in_rate, out_rate = 3.00, 15.00
+    ans_cost = (tot_in / 1e6) * in_rate + (tot_out / 1e6) * out_rate
+    write_per_q = 0.0029 if args.bench == "longmemeval" else 0.0002
     avg_ret = sum(r["retrieved_tokens"] for r in out_recs) / max(1, n)
 
     summary = {
         "benchmark": args.bench,
         "contexts": args.contexts,
+        "answer_backend": args.answer_backend,
         "answer_model": args.answer_model,
         "judge_model": args.judge_model,
         "total_questions": n,
@@ -414,14 +450,15 @@ def main() -> None:
         "avg_retrieved_tokens_per_q": round(avg_ret, 1),
         "answer_input_tokens": tot_in,
         "answer_output_tokens": tot_out,
-        "cost_per_task_sonnet_total_usd": round(ans_cost / max(1, n), 5),
+        "cost_per_task_reader_usd": round(ans_cost / max(1, n), 5),
+        "cost_per_task_full_hosted_usd": round((ans_cost / max(1, n)) + write_per_q, 5),
         "elapsed_sec": round(time.time() - t0, 1),
         "records": out_recs,
     }
     Path(args.out).write_text(json.dumps(summary, indent=2), encoding="utf-8")
 
     print(f"\n=== 2-HOP {args.bench.upper()} ({args.answer_model} / judge={args.judge_model}) ===", flush=True)
-    print(f"Overall: {ok}/{n} ({100*ok/max(1,n):.2f}%) | hop2={100*h2_cnt/max(1,n):.1f}% | avg_ret={avg_ret:.0f} | $/task=${summary['cost_per_task_sonnet_total_usd']:.5f}", flush=True)
+    print(f"Overall: {ok}/{n} ({100*ok/max(1,n):.2f}%) | hop2={100*h2_cnt/max(1,n):.1f}% | avg_ret={avg_ret:.0f} | $/task(reader)=${summary['cost_per_task_reader_usd']:.5f} | $/task(full)=${summary['cost_per_task_full_hosted_usd']:.5f}", flush=True)
     for k, v in by_cat.items():
         print(f"  {k:28s}: {v['correct']}/{v['total']} ({100*v['accuracy']:.1f}%, hop2={100*v['hop2_rate']:.0f}%)", flush=True)
 
