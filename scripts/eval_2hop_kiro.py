@@ -98,12 +98,20 @@ def _index_raw_turns_locomo(raw_path: str) -> dict[str, list[dict]]:
     return by_sid
 
 
+COUNT_ORDER_RE = re.compile(
+    r"\b(how many|total|sum|spent|order|earliest|latest|all|every|list|number of|times|weeks|months)\b",
+    re.I,
+)
+
+
 def _retrieve_hop2_extra(
     turns: list[dict],
     sub_qs: list[str],
     existing_ctx: str,
     ref_date_iso: str | None,
     max_tokens: int = 2400,
+    exhaustive: bool = False,
+    question: str = "",
 ) -> str:
     if not turns or not sub_qs:
         return ""
@@ -120,7 +128,10 @@ def _retrieve_hop2_extra(
     if not ranked:
         return ""
 
-    # Pick top-12 highest-scoring turns (preferring diverse sessions), and expand top-3 with ±2 neighboring turns
+    # Pick top-K highest-scoring turns across distinct sessions, and expand top-3 with ±2 neighboring turns
+    max_seeds = 28 if exhaustive else 12
+    is_count_order = bool(COUNT_ORDER_RE.search(question))
+    per_sess_cap = 1 if (exhaustive and is_count_order) else 2
     by_sess_idx: dict[tuple[str, int], dict] = {(t["session_id"], t["turn_idx"]): t for t in turns}
     selected_keys: list[tuple[str, int]] = []
     seen_keys: set[tuple[str, int]] = set()
@@ -134,11 +145,11 @@ def _retrieve_hop2_extra(
 
     top_seeds: list[dict] = []
     for i in ranked:
-        if len(top_seeds) >= 12:
+        if len(top_seeds) >= max_seeds:
             break
         t_obj = turns[i]
         sid = t_obj["session_id"]
-        if sess_counts.get(sid, 0) >= 2 and len(top_seeds) < 8:
+        if sess_counts.get(sid, 0) >= per_sess_cap and (is_count_order or len(top_seeds) < 8):
             continue
         sess_counts[sid] = sess_counts.get(sid, 0) + 1
         top_seeds.append(t_obj)
@@ -196,6 +207,7 @@ def main() -> None:
     ap.add_argument("--workers", type=int, default=16)
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--hop2-max-tokens", type=int, default=2400)
+    ap.add_argument("--exhaustive-hop2", action="store_true", help="Scan up to 28 distinct sessions in Hop 2 + stricter counting/order/pref recall")
     ap.add_argument("--resume", action="store_true")
     ap.add_argument("--skip-judge", action="store_true")
     args = ap.parse_args()
@@ -215,6 +227,11 @@ def main() -> None:
         "\n- CRITICAL: If ANY fact, session, item to count, preference detail, or continuation of a cut-off list/response is missing from the excerpts, "
         'do NOT guess or say "I can\'t tell" — instead output ONLY one line: `NEED_MORE: <query 1> | <query 2> | <query 3>` (concise keywords only).'
     )
+    if args.exhaustive_hop2:
+        hop1_extra += (
+            "\n- EXHAUSTIVE CHECK: For ANY counting/total/sum/order/all/every/how-many/recommendation/have-I-ever/where-is-my-X question, "
+            "even if you already found 2-5 items, output `NEED_MORE: <broad topic keywords>` if there is ANY chance another session exists that you haven't seen yet."
+        )
     if args.bench == "longmemeval":
         hop1_sys = (
             HOP1_LME_SYS
@@ -289,7 +306,15 @@ def main() -> None:
                 m = NEED_MORE_RE.search(r1)
                 hop2_queries = [s.strip() for s in (m.group(1) if m else q).split("|") if s.strip()][:3]
                 conv_key = it["question_id"] if args.bench == "longmemeval" else it["sample_id"]
-                extra = _retrieve_hop2_extra(raw_index.get(conv_key, []), hop2_queries or [q], ctx1, q_iso, args.hop2_max_tokens)
+                extra = _retrieve_hop2_extra(
+                    raw_index.get(conv_key, []),
+                    hop2_queries or [q],
+                    ctx1,
+                    q_iso,
+                    args.hop2_max_tokens,
+                    exhaustive=args.exhaustive_hop2,
+                    question=q,
+                )
                 merged_ctx = f"{ctx1}\n\n## Additional Retrieved Conversation Excerpts (Hop 2)\n{extra}" if extra else ctx1
                 if args.bench == "longmemeval":
                     p2 = f"{final_sys}\n\nCURRENT_DATE: {q_date}\nEXCERPTS:\n{merged_ctx}\n\nQUESTION: {q}\n\nDo NOT use any tools. Answer directly."
