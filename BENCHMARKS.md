@@ -14,8 +14,8 @@ Exact datasets & upstream judge prompts matching `supermemoryai/memorybench`:
 | Tier | Writer + Reader | LME-S (500 Qs) | LoCoMo (1,540 Qs) | Reader `$/task` | Full Hosted `$/task` (LME-S / Real App) | Self-Hosted |
 |---|---|---:|---:|---:|---:|---:|
 | **Supermemory Learner-1 (ref)** | Closed `Learner-1` + `Sonnet 5.5` | `94.0%` | `93.0%` | `$0.028*` | not published | No (closed) |
-| **`OpenDream-Lite` v10** | `Dreamer-1-7B v2` + `Muse Ember 1.1` + Ember Scanner | **`93.60%`** (468/500) | — | **`$0.00144`** | **`$0.00434`** / `$0.00164` | Hybrid |
-| **`OpenDream-Balanced` v10** | `Dreamer-1-7B v2` + Smart Router (`Ember 1.1` ↔ `Sonnet 5.6`) | **`97.00%`** (485/500) | — | **`$0.01750`** | **`$0.02040`** / `$0.01770` | Hybrid |
+| **`OpenDream-Lite` v10** | `Dreamer-1-7B v2` + `Muse Ember 1.1` (LME-S) / `deepseek-3.2` (LoCoMo) | **`93.60%`** (468/500) | **`89.87%`** (1,384/1,540 @ `2.7K` tok) | **`$0.00144`** / **`$0.00113`** | **`$0.00434`** / **`$0.00133`** | Hybrid |
+| **`OpenDream-Balanced` v10** | `Dreamer-1-7B v2` + Smart Router (`Ember`/`deepseek-3.2` ↔ `Sonnet 5.6`) | **`97.00%`** (485/500) | **`91.82%`** (1,414/1,540 @ `2.7K` tok) | **`$0.01750`** / **`$0.00462`** | **`$0.02040`** / **`$0.00482`** | Hybrid |
 | **`OpenDream-Pro` v10** | `Dreamer-1-7B v2` + `Sonnet 5.6` Hop-1 + `Opus 5.5` Hop-2 | **`97.80%`** (489/500) | **`96.10%`** (1,480/1,540 @ `2.8K` tok) | **`$0.02670`** (LME-S) / **`$0.01389`** (LoCoMo) | `$0.02960` / `$0.01409` | Hybrid |
 
 > *\*Supermemory's `$0.028` comes from its own internal benchmark, not LongMemEval-S or LoCoMo. It has not published a cost for either, so read it as a reference point, not a like-for-like cost comparison.*
@@ -51,11 +51,18 @@ Exact datasets & upstream judge prompts matching `supermemoryai/memorybench`:
 | Zep | `94.7%` | `5.8K` | published (`+1.40 pts` lower, **2.1× larger ctx**) |
 | **`OpenDream v8` (no scan)** | **`94.42%`** (1,454/1,540) | **`2.7K`** | `$0.01164` reader / `$0.01184` full (`hop2=13.6%`, `Qwen2.5-32B-AWQ` judge) |
 | Graphon | `94.0%` | `7.9K` | published (`+2.10 pts` lower, **2.9× larger ctx**) |
-| Supermemory Learner-1 | `93.0%` | `4.8K` | published (`+3.10 pts` lower, **1.7× larger ctx**) |
-| Mem0 | `92.5%` | `7.0K` | published (`+3.60 pts` lower, **2.5× larger ctx**) |
-| Hindsight | `92.0%` | `36.2K` | published (`+4.10 pts` lower, **13.1× larger ctx**) |
+| **Supermemory Learner-1** | `93.0%` | `4.8K` | published (`+3.10 pts` lower, **1.7× larger ctx**) |
+| **Mem0** | `92.5%` | `7.0K` | published (`+3.60 pts` lower, **2.5× larger ctx**) |
+| **Hindsight** | `92.0%` | `36.2K` | published (`+4.10 pts` lower, **13.1× larger ctx**) |
+| **`OpenDream-Balanced` v10** | **`91.82%`** (1,414/1,540) | **`2.7K`** | `$0.00462` reader / `$0.00482` full (`deepseek-3.2` ↔ `Sonnet 5.6`, `hop2=14.5%`, `claude-sonnet-5.6` judge) |
+| **`OpenDream-Lite` v10** | **`89.87%`** (1,384/1,540) | **`2.7K`** | `$0.00113` reader / `$0.00133` full (`deepseek-3.2`, `hop2=15.1%`, `claude-sonnet-5.6` judge) |
+| **`OpenDream-Local` v4** | **`86.88%`** (1,338/1,540) | **`2.2K`** | `$0.00056` open API / **`$0.00` self-hosted** (`Qwen2.5-32B-AWQ`) |
 
 **`OpenDream-Pro` v10 per-category (`claude-sonnet-5.6` judge):** `single-hop` **`97.7%`** (822/841) · `multi-hop` **`96.8%`** (273/282) · `temporal` **`92.5%`** (297/321) · `open-domain` **`91.7%`** (88/96).
+
+**`OpenDream-Balanced` v10 per-category (`claude-sonnet-5.6` judge):** `single-hop` **`95.1%`** (800/841) · `multi-hop` **`92.9%`** (262/282) · `temporal` **`86.9%`** (279/321) · `open-domain` `76.0%` (73/96).
+
+**`OpenDream-Lite` v10 per-category (`claude-sonnet-5.6` judge):** `single-hop` **`94.9%`** (798/841) · `multi-hop` **`90.1%`** (254/282) · `temporal` **`83.8%`** (269/321) · `open-domain` `65.6%` (63/96).
 
 **`OpenDream v8` per-category (no full-conv scan, `Qwen2.5-32B-Instruct-AWQ` judge):** `single-hop` **95.4%** · `multi-hop` **95.0%** · `temporal` **92.2%** · `open-domain` **91.7%** · `hop2=13.6%`.
 
