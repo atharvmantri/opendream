@@ -5,13 +5,14 @@
   <a href="#results"><b>Results</b></a> ·
   <a href="#how-it-works"><b>How it works</b></a> ·
   <a href="#use-it-with-a-model"><b>Use it with a model</b></a> ·
+  <a href="#run-it-as-a-server"><b>Server and MCP</b></a> ·
   <a href="#reproduce-the-runs"><b>Reproduce</b></a> ·
   <a href="#limits"><b>Limits</b></a>
 </p>
 
 OpenDream gives an AI agent long-term memory. It turns chats into short dated facts and searches them when a question comes in. If the search isn't enough, it rereads everything the user has said before answering.
 
-OpenDream Pro gets **97.8%** on LongMemEval-S (489 of 500 questions). Supermemory reports 94.0% for Learner-1.
+OpenDream Pro gets **97.8%** on LongMemEval-S (489 of 500 questions) and **96.1%** on LoCoMo (1,480 of 1,540 questions, 2.8K avg context tokens). Supermemory reports 94.0% on LongMemEval-S and 93.0% on LoCoMo for Learner-1.
 
 <p align="center"><a href="docs/assets/demo.mp4"><img src="docs/assets/demo.gif" alt="Animation of a real benchmark question about hours spent playing games. Search alone finds four of five games and answers 135. OpenDream Pro rereads all 215 user messages, finds the missing one and answers 140, which is correct." width="100%"></a></p>
 <p align="center"><sub>A real question from the benchmark. The user mentioned the missing game in passing, while asking for recommendations. <a href="docs/assets/demo.mp4">Watch the full-quality video</a>.</sub></p>
@@ -146,11 +147,52 @@ The smaller versions haven't been run on the benchmarks. For Ollama, run `ollama
 
 By default, search uses keywords only. For embeddings and reranking, install `pip install -e ".[retrieval]"` and pass your own `embed_fn` and `rerank_fn` to `HybridRetriever`.
 
+## Run it as a server
+
+The server keeps a separate memory for each `namespace`, usually one per user. It only accepts requests from your own machine and has no login, so put your own backend in front of it.
+
+```bash
+OPENDREAM_LLM_URL=http://localhost:8000/v1 opendream-server
+```
+
+```bash
+curl http://127.0.0.1:4800/add -H 'Content-Type: application/json' -d '{"namespace": "nino", "session_id": "call-1", "messages": [{"role": "user", "content": "My budget is $85,000."}]}'
+curl http://127.0.0.1:4800/search -H 'Content-Type: application/json' -d '{"namespace": "nino", "query": "budget"}'
+```
+
+Put the returned `context` in your agent's prompt. Send only new messages each time, because sending the same ones again stores them twice. To save a sentence as it is, without a model, send `"fact"` instead of `"messages"`.
+
+Memories are stored as unencrypted JSON files in `~/.opendream`. Set `OPENDREAM_DIR` to change that.
+
+### Use it in a coding agent
+
+`opendream-mcp` is an MCP server with two tools, `remember` and `recall`. Each project folder gets its own memory, and it doesn't need a model.
+
+```bash
+claude mcp add opendream -- opendream-mcp
+```
+
+Models don't always think to call `recall`. `opendream-context` fixes that by adding the closest saved notes to each prompt before the model sees it.
+
+For Claude Code, add this to `.claude/settings.json`:
+
+```json
+{
+  "hooks": {
+    "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "opendream-context" }] }]
+  }
+}
+```
+
+For opencode, copy [`integrations/opencode.js`](integrations/opencode.js) to `~/.config/opencode/plugins/opendream.js`.
+
+Search here is by keyword, and the reread step isn't included yet.
+
 ## Reproduce the runs
 
 ```bash
 pip install -e ".[dev]"
-python -m pytest -q tests/test_core.py
+python -m pytest -q tests
 ```
 
 <details>
@@ -211,7 +253,9 @@ python3 scripts/eval_2hop_kiro.py --contexts results/contexts_v4.json \
 opendream/      the memory engine: gate, dates, writer, store, search
 training/       synthetic chat generator and training code for Dreamer-1-7B
 scripts/        benchmark runner, grading and dashboard
-tests/          tests for the engine
+tests/          tests for the engine and servers
+bench/          cost test for coding agents
+integrations/   opencode plugin that adds notes to each prompt
 modal_app.py    training and benchmark jobs on Modal
 Modelfile       Ollama setup for Dreamer-1-7B
 BENCHMARKS.md   the full benchmark log, including what didn't work

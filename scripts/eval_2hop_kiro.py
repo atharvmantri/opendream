@@ -137,8 +137,8 @@ def _build_user_history_text(
     ref_date_iso: str | None,
     max_turn_chars: int = 1200,
 ) -> str:
-    """Concatenate all user turns chronologically with date/offset headers for full-history scanning."""
-    user_turns = [t for t in turns if (t.get("role") or "").lower() == "user" and (t.get("text") or "").strip()]
+    """Concatenate all non-assistant conversation turns chronologically with date/offset headers for full-history scanning."""
+    user_turns = [t for t in turns if (t.get("role") or "").lower() != "assistant" and (t.get("text") or "").strip()]
     user_turns.sort(key=lambda x: (x.get("date") or "9999", x["session_id"], x["turn_idx"]))
     lines: list[str] = []
     for t in user_turns:
@@ -158,15 +158,17 @@ def _run_ember_scanner(
     q_date: str,
     q_iso: str | None,
     scanner_model: str,
+    scanner_backend: str = "opencode",
 ) -> tuple[str, int, int]:
     """Scan ALL user turns across all sessions with a cheap fast model to extract verbatim evidence."""
     hist = _build_user_history_text(turns, q_iso)
     if not hist:
         return ("", 0, 0)
+    date_line = f"CURRENT_DATE: {q_date}\n" if q_date else ""
     prompt = (
         "You are an exhaustive verbatim evidence extractor.\n"
-        "Below is the user's ENTIRE chronological message history across all sessions.\n"
-        "Extract EVERY user message (copy its `[date | session_id]` header and exact key sentence/numbers verbatim) "
+        "Below is the ENTIRE chronological conversation history across all sessions (user messages / named speakers).\n"
+        "Extract EVERY message/turn (copy its `[date | session_id]` header and exact key sentence/numbers verbatim) "
         "that could possibly be relevant to answering the QUESTION.\n"
         "- Include ALL concrete examples, hyponyms, and synonyms! "
         "(e.g. for 'musical instruments' include guitar/piano/violin/drum/ukulele; "
@@ -176,13 +178,16 @@ def _run_ember_scanner(
         "for 'kitchen items' include any appliance/utensil/shelf/cookware).\n"
         "- Include dates, prices, counts, updates, and corrections verbatim.\n"
         "- Do NOT answer the question or add commentary. Output ONLY the matching lines, or `NONE` if zero match.\n\n"
-        f"CURRENT_DATE: {q_date}\n"
+        f"{date_line}"
         f"QUESTION: {question}\n\n"
-        f"FULL_USER_HISTORY:\n{hist}\n\n"
+        f"FULL_CONVERSATION_HISTORY:\n{hist}\n\n"
         "Do NOT use any tools. Output ONLY the verbatim matching lines (with headers) or NONE."
     )
     in_tok = estimate_tokens(prompt)
-    raw = _call_opencode(scanner_model, prompt, timeout=180).strip()
+    if scanner_backend == "kiro":
+        raw = _call_kiro(scanner_model, prompt, timeout=180).strip()
+    else:
+        raw = _call_opencode(scanner_model, prompt, timeout=180).strip()
     out_tok = estimate_tokens(raw)
     if not raw or raw.upper() == "NONE":
         return ("", in_tok, out_tok)
@@ -203,6 +208,10 @@ def _model_rates(model_name: str) -> tuple[float, float]:
     m = (model_name or "").lower()
     if "muse-ember" in m:
         return (0.07, 0.35)
+    if "deepseek" in m:
+        return (0.14, 0.28)
+    if "minimax" in m:
+        return (0.15, 0.60)
     if "opus" in m:
         return (5.00, 25.00)
     if "haiku" in m:
@@ -324,6 +333,7 @@ def main() -> None:
     ap.add_argument("--hop2-max-tokens", type=int, default=2400)
     ap.add_argument("--exhaustive-hop2", action="store_true", help="Scan up to 28 distinct sessions in Hop 2 + stricter counting/order/pref recall")
     ap.add_argument("--ember-scanner", action="store_true", help="On Hop 2, scan ALL user turns across all sessions via scanner-model for exhaustive verbatim recall")
+    ap.add_argument("--scanner-backend", choices=["opencode", "kiro"], default="opencode")
     ap.add_argument("--scanner-model", default="opencode-go/muse-ember-1.1")
     ap.add_argument("--force-hop2-counting", action="store_true", help="Force Hop-2 verification whenever question text matches COUNT_ORDER_RE (zero leakage)")
     ap.add_argument("--resume", action="store_true")
@@ -452,7 +462,7 @@ def main() -> None:
                 scanner_hits = ""
                 if args.ember_scanner:
                     scanner_hits, sc_in, sc_out = _run_ember_scanner(
-                        conv_turns, q, q_date, q_iso, args.scanner_model
+                        conv_turns, q, q_date, q_iso, args.scanner_model, args.scanner_backend
                     )
                     in_tok += sc_in
                     out_tok += sc_out

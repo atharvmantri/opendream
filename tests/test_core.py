@@ -326,9 +326,12 @@ def test_build_user_history_text() -> None:
         {"session_id": "s2", "turn_idx": 0, "date": "2023-05-20", "role": "user", "text": "user: I bought a ukulele."},
         {"session_id": "s1", "turn_idx": 0, "date": "2023-05-10", "role": "assistant", "text": "assistant: Big essay..."},
         {"session_id": "s1", "turn_idx": 1, "date": "2023-05-10", "role": "user", "text": "user: I play guitar."},
+        {"session_id": "s3", "turn_idx": 0, "date": "2023-05-22", "role": "Caroline", "text": "Caroline: I painted a sunset."},
+        {"session_id": "s3", "turn_idx": 1, "date": "2023-05-22", "role": "Melanie", "text": "Melanie: That looks awesome."},
     ]
     out = _build_user_history_text(turns, "2023-05-30")
     assert "Big essay" not in out
     assert "guitar" in out and "ukulele" in out
-    assert out.index("guitar") < out.index("ukulele")
+    assert "Caroline: I painted a sunset." in out and "Melanie: That looks awesome." in out
+    assert out.index("guitar") < out.index("ukulele") < out.index("Caroline")
     assert "20 days" in out and "before CURRENT_DATE" in out

@@ -16,7 +16,7 @@ Exact datasets & upstream judge prompts matching `supermemoryai/memorybench`:
 | **Supermemory Learner-1 (ref)** | Closed `Learner-1` + `Sonnet 5.5` | `94.0%` | `93.0%` | `$0.028*` | not published | No (closed) |
 | **`OpenDream-Lite` v10** | `Dreamer-1-7B v2` + `Muse Ember 1.1` + Ember Scanner | **`93.60%`** (468/500) | — | **`$0.00144`** | **`$0.00434`** / `$0.00164` | Hybrid |
 | **`OpenDream-Balanced` v10** | `Dreamer-1-7B v2` + Smart Router (`Ember 1.1` ↔ `Sonnet 5.6`) | **`97.00%`** (485/500) | — | **`$0.01750`** | **`$0.02040`** / `$0.01770` | Hybrid |
-| **`OpenDream-Pro` v10** | `Dreamer-1-7B v2` + `Sonnet 5.6` Hop-1 + `Opus 5.5` Hop-2 | **`97.80%`** (489/500) | **`94.42%`** *(v8, `$0.01164`)* | **`$0.02670`** | `$0.02960` / `$0.02690` | Hybrid |
+| **`OpenDream-Pro` v10** | `Dreamer-1-7B v2` + `Sonnet 5.6` Hop-1 + `Opus 5.5` Hop-2 | **`97.80%`** (489/500) | **`96.10%`** (1,480/1,540 @ `2.8K` tok) | **`$0.02670`** (LME-S) / **`$0.01389`** (LoCoMo) | `$0.02960` / `$0.01409` | Hybrid |
 
 > *\*Supermemory's `$0.028` comes from its own internal benchmark, not LongMemEval-S or LoCoMo. It has not published a cost for either, so read it as a reference point, not a like-for-like cost comparison.*
 
@@ -42,9 +42,22 @@ Exact datasets & upstream judge prompts matching `supermemoryai/memorybench`:
 | `temporal-reasoning` | 133 | 126 (94.7%) | **131 (98.5%)** | **131 (98.5%)** | 122 (91.7%) | 124 (93.2%) |
 | **Overall** | **500** | **468 (93.60%)** | **485 (97.00%)** | **489 (97.80%)** | **469 (93.80%)** | **465 (93.00%)** |
 
-### LoCoMo (1,540 Qs, `Dreamer-1-7B v2` + `OpenDream v8` + `claude-sonnet-5.6` reader, `Qwen2.5-32B-Instruct-AWQ` judge with the Mem0 prompt)
-- **Overall:** **`94.42%` (`1,454/1,540`)** — **`+1.42 pts` above Learner-1 (`93.0%`)**, **`$0.01164/task` reader / `$0.01184/task` full hosted**.
-- `single-hop`: **95.4%** · `multi-hop`: **95.0%** · `temporal`: **92.2%** · `open-domain`: **91.7%** · `hop2=13.6%`.
+### LoCoMo (1,540 Qs, Verbatim Mem0 `ACCURACY_PROMPT` Judge)
+
+| System | Accuracy (1,540 Qs) | Avg Context Tokens | Notes / Cost |
+|---|---:|---:|---|
+| **`OpenDream-Pro` v10 (ours)** | **`96.10%`** (1,480/1,540) | **`2.8K`** | `$0.01389` reader / `$0.01409` full (`deepseek-3.2` scan, `hop2=15.8%`, `claude-sonnet-5.6` judge) |
+| Neurophic | `95.3%` | `6.3K` | published (`+0.80 pts` lower, **2.3× larger ctx**) |
+| Zep | `94.7%` | `5.8K` | published (`+1.40 pts` lower, **2.1× larger ctx**) |
+| **`OpenDream v8` (no scan)** | **`94.42%`** (1,454/1,540) | **`2.7K`** | `$0.01164` reader / `$0.01184` full (`hop2=13.6%`, `Qwen2.5-32B-AWQ` judge) |
+| Graphon | `94.0%` | `7.9K` | published (`+2.10 pts` lower, **2.9× larger ctx**) |
+| Supermemory Learner-1 | `93.0%` | `4.8K` | published (`+3.10 pts` lower, **1.7× larger ctx**) |
+| Mem0 | `92.5%` | `7.0K` | published (`+3.60 pts` lower, **2.5× larger ctx**) |
+| Hindsight | `92.0%` | `36.2K` | published (`+4.10 pts` lower, **13.1× larger ctx**) |
+
+**`OpenDream-Pro` v10 per-category (`claude-sonnet-5.6` judge):** `single-hop` **`97.7%`** (822/841) · `multi-hop` **`96.8%`** (273/282) · `temporal` **`92.5%`** (297/321) · `open-domain` **`91.7%`** (88/96).
+
+**`OpenDream v8` per-category (no full-conv scan, `Qwen2.5-32B-Instruct-AWQ` judge):** `single-hop` **95.4%** · `multi-hop` **95.0%** · `temporal` **92.2%** · `open-domain` **91.7%** · `hop2=13.6%`.
 
 ## Honest Ablation Log (What Worked & What Failed)
 

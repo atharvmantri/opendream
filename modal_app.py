@@ -3607,3 +3607,212 @@ def upload_to_hf(
     url = f"https://huggingface.co/{repo_id}"
     print(f"Uploaded {ckpt_dir} -> {url} (private={private})", flush=True)
     return {"repo_id": repo_id, "url": url, "private": private, "checkpoint": checkpoint_name}
+
+
+@app.function(
+    image=image,
+    gpu="L40S",
+    volumes={"/vol": vol},
+    timeout=3600,
+)
+def eval_v10_local_locomo_shard(
+    shard_idx: int,
+    n_shards: int = 4,
+    reader_model: str = "Qwen/Qwen3-32B-FP8",
+) -> dict:
+    """100% Open-Source Tier 0 v10 LoCoMo shard: Qwen3-32B-FP8 over contexts_v4.json + self-scanning full conversation."""
+    import re
+    import sys
+    import time
+
+    from vllm import LLM, SamplingParams
+
+    sys.path.insert(0, "/app")
+    from opendream.cost import estimate_tokens
+    from scripts.eval_2hop_kiro import (
+        COUNT_ORDER_RE,
+        _build_user_history_text,
+        _index_raw_turns_locomo,
+        _retrieve_hop2_extra,
+    )
+    from scripts.eval_locomo import extract_final_answer
+    from scripts.eval_opendream_v4_2hop import FINAL_LOCOMO_SYS, HOP1_LOCOMO_SYS
+
+    t0 = time.time()
+    results_dir = Path("/vol/results")
+    ctx_data = json.loads((results_dir / "contexts_v4.json").read_text(encoding="utf-8"))
+    all_items = ctx_data["locomo"]
+    per = (len(all_items) + n_shards - 1) // n_shards
+    start, end = shard_idx * per, min(len(all_items), (shard_idx + 1) * per)
+    items = all_items[start:end]
+    raw_idx = _index_raw_turns_locomo("/vol/data/locomo10.json")
+    print(f"[v10 local locomo shard {shard_idx}/{n_shards}] Qs [{start}:{end}] (n={len(items)})", flush=True)
+
+    active_reader = reader_model
+    try:
+        r_llm = LLM(model=reader_model, gpu_memory_utilization=0.92, max_model_len=28672, trust_remote_code=True)
+    except Exception as e:
+        print(f"[v10 local locomo shard {shard_idx}] {reader_model} failed ({e}), falling back to Qwen2.5-32B-Instruct-AWQ (awq_marlin)", flush=True)
+        active_reader = "Qwen/Qwen2.5-32B-Instruct-AWQ"
+        r_llm = LLM(model=active_reader, dtype="float16", quantization="awq_marlin", gpu_memory_utilization=0.90, max_model_len=28672, trust_remote_code=True)
+    r_tok = r_llm.get_tokenizer()
+
+    def _strip_think(txt: str) -> str:
+        return re.sub(r"<think>.*?</think>", "", txt, flags=re.S).strip()
+
+    def _cap_prompt(sp: str | None, up: str, max_tok: int = 26500) -> str:
+        msgs = ([{"role": "system", "content": sp}] if sp else []) + [{"role": "user", "content": up}]
+        try:
+            p = r_tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True, enable_thinking=False)
+        except TypeError:
+            p = r_tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
+        ids = r_tok.encode(p, add_special_tokens=False)
+        if len(ids) <= max_tok:
+            return p
+        keep_chars = int(len(up) * (max_tok / max(1, len(ids))) * 0.90)
+        up_t = up[:keep_chars] + "\n...[truncated]"
+        msgs = ([{"role": "system", "content": sp}] if sp else []) + [{"role": "user", "content": up_t}]
+        try:
+            return r_tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True, enable_thinking=False)
+        except TypeError:
+            return r_tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
+
+    open_rule = '\n- For "Would X ...?" or open-domain inference questions, include stance + 1-sentence reason: `Answer: <Likely yes/Likely no/answer>; <brief reason>`.'
+    hop1_sys = (
+        HOP1_LOCOMO_SYS
+        + open_rule
+        + '\n- CRITICAL: If ANY fact, session, item to count, preference detail, or continuation is missing, output ONLY: `NEED_MORE: <keywords>`.'
+    )
+    final_sys = FINAL_LOCOMO_SYS + open_rule
+
+    h1_prompts = [
+        _cap_prompt(hop1_sys, f"EXCERPTS:\n{it.get('context') or '(none)'}\n\nQUESTION: {it['question']}", 10000)
+        for it in items
+    ]
+    h1_outs = r_llm.generate(h1_prompts, SamplingParams(temperature=0.0, max_tokens=256), use_tqdm=False)
+    m_in = m_out = 0
+    hop2_indices: list[int] = []
+    scan_prompts: list[str] = []
+    h1_texts: list[str] = []
+    for i, (it, o) in enumerate(zip(items, h1_outs)):
+        m_in += len(o.prompt_token_ids)
+        m_out += len(o.outputs[0].token_ids)
+        txt = _strip_think(o.outputs[0].text)
+        h1_texts.append(txt)
+        q = it["question"]
+        if ("NEED_MORE:" in txt.upper()) or bool(COUNT_ORDER_RE.search(q)):
+            hop2_indices.append(i)
+            hist = _build_user_history_text(raw_idx.get(it["sample_id"], []), None, max_turn_chars=1000)
+            sc_up = (
+                "You are an exhaustive verbatim evidence extractor.\n"
+                "Extract EVERY message/turn (copy its `[date | session_id]` header and exact key sentence/numbers verbatim) "
+                "relevant to answering the QUESTION, including ALL concrete examples, hyponyms, and synonyms.\n"
+                "Output ONLY the matching lines, or NONE.\n\n"
+                f"QUESTION: {q}\n\nFULL_CONVERSATION_HISTORY:\n{hist}"
+            )
+            scan_prompts.append(_cap_prompt(None, sc_up, 26500))
+
+    print(f"[v10 local locomo shard {shard_idx}] Pass 1 done ({time.time()-t0:.1f}s) -> scanning {len(hop2_indices)}/{len(items)} Qs", flush=True)
+    scan_texts: dict[int, str] = {}
+    if scan_prompts:
+        sc_outs = r_llm.generate(scan_prompts, SamplingParams(temperature=0.0, max_tokens=600), use_tqdm=False)
+        for i, o in zip(hop2_indices, sc_outs):
+            m_in += len(o.prompt_token_ids)
+            m_out += len(o.outputs[0].token_ids)
+            st = _strip_think(o.outputs[0].text).strip()
+            scan_texts[i] = "" if st.upper() == "NONE" else st
+
+    h2_prompts = []
+    merged_toks: dict[int, int] = {}
+    for i in hop2_indices:
+        it = items[i]
+        ctx1 = it.get("context") or ""
+        q = it["question"]
+        bm25_extra = _retrieve_hop2_extra(raw_idx.get(it["sample_id"], []), [q], ctx1, None, 1000, exhaustive=True, question=q)
+        secs = [ctx1]
+        if scan_texts.get(i):
+            secs.append(f"## Exhaustive Full-History Matches (Self-Scan)\n{scan_texts[i]}")
+        if bm25_extra:
+            secs.append(f"## Additional Retrieved Excerpts (BM25)\n{bm25_extra}")
+        merged = "\n\n".join(s for s in secs if s)
+        merged_toks[i] = estimate_tokens(merged)
+        h2_prompts.append(_cap_prompt(final_sys, f"EXCERPTS:\n{merged}\n\nQUESTION: {q}", 12000))
+
+    h2_preds: dict[int, str] = {}
+    if h2_prompts:
+        h2_outs = r_llm.generate(h2_prompts, SamplingParams(temperature=0.0, max_tokens=256), use_tqdm=False)
+        for i, o in zip(hop2_indices, h2_outs):
+            m_in += len(o.prompt_token_ids)
+            m_out += len(o.outputs[0].token_ids)
+            h2_preds[i] = extract_final_answer(_strip_think(o.outputs[0].text))
+
+    out_recs = []
+    hop2_set = set(hop2_indices)
+    for i, it in enumerate(items):
+        r = dict(it)
+        r["prediction"] = h2_preds[i] if i in hop2_set else extract_final_answer(h1_texts[i])
+        r["hop2_used"] = i in hop2_set
+        r["retrieved_tokens"] = merged_toks[i] if i in hop2_set else estimate_tokens(it.get("context") or "")
+        r["correct"] = -1
+        r["judge_raw"] = "SKIPPED"
+        out_recs.append(r)
+
+    shard_res = {
+        "shard_idx": shard_idx,
+        "reader_model": active_reader,
+        "answer_input_tokens": m_in,
+        "answer_output_tokens": m_out,
+        "hop2_count": len(hop2_indices),
+        "elapsed_sec": round(time.time() - t0, 1),
+        "records": out_recs,
+    }
+    (results_dir / f"final_locomo_v10_tier0_shard{shard_idx}.json").write_text(json.dumps(shard_res, indent=2), encoding="utf-8")
+    vol.commit()
+    print(f"[v10 local locomo shard {shard_idx}] DONE {len(out_recs)} Qs (hop2={len(hop2_indices)}) in {time.time()-t0:.1f}s", flush=True)
+    return {k: v for k, v in shard_res.items() if k != "records"}
+
+
+@app.function(image=image, volumes={"/vol": vol}, timeout=3600)
+def run_v10_local_locomo_parallel(n_shards: int = 4) -> dict:
+    """Fan out 100% open-source Tier 0 v10 LoCoMo (Qwen3-32B-FP8 + self-scanner) across 4x L40S GPUs."""
+    import time
+
+    t0 = time.time()
+    print(f"=== Launching {n_shards}x L40S shards for Tier 0 v10 LoCoMo (Qwen3-32B-FP8 + self-scanner) ===", flush=True)
+    summaries = list(eval_v10_local_locomo_shard.starmap([(i, n_shards) for i in range(n_shards)]))
+    vol.reload()
+    results_dir = Path("/vol/results")
+    merged = []
+    ain = aout = h2c = 0
+    active_reader = summaries[0]["reader_model"] if summaries else "unknown"
+    for si in range(n_shards):
+        rp = results_dir / f"final_locomo_v10_tier0_shard{si}.json"
+        if rp.exists():
+            rd = json.loads(rp.read_text(encoding="utf-8"))
+            merged.extend(rd.get("records", []))
+            ain += rd.get("answer_input_tokens", 0)
+            aout += rd.get("answer_output_tokens", 0)
+            h2c += rd.get("hop2_count", 0)
+    n = len(merged)
+    avg_ret = sum(r.get("retrieved_tokens", 0) for r in merged) / max(1, n)
+    a_open = (ain / 1e6) * 0.15 + (aout / 1e6) * 0.40
+    res = {
+        "benchmark": f"LoCoMo (Tier 0 v10 100% Open-Source: {active_reader} + Self-Scanner)",
+        "reader_model": active_reader,
+        "total_questions": n,
+        "total_correct": -n,
+        "overall_accuracy": -1.0,
+        "hop2_rate": round(h2c / max(1, n), 4),
+        "avg_retrieved_tokens_per_q": round(avg_ret, 1),
+        "answer_input_tokens": ain,
+        "answer_output_tokens": aout,
+        "cost_per_task_open_api_usd": round((a_open / max(1, n)) + 0.0002, 5),
+        "cost_per_task_reader_open_api_usd": round(a_open / max(1, n), 5),
+        "cost_per_task_self_hosted_usd": 0.0,
+        "elapsed_sec": round(time.time() - t0, 1),
+        "records": merged,
+    }
+    (results_dir / "final_locomo_v10_tier0_local.json").write_text(json.dumps(res, indent=2), encoding="utf-8")
+    vol.commit()
+    print(f"\n=== TIER 0 v10 LoCoMo READY (n={n}, hop2={100*h2c/max(1,n):.1f}%, avg_ret={avg_ret:.0f}, reader_open=${res['cost_per_task_reader_open_api_usd']:.5f}, self_hosted=$0.00, elapsed={time.time()-t0:.1f}s) ===", flush=True)
+    return {k: v for k, v in res.items() if k != "records"}
